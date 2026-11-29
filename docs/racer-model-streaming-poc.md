@@ -7,13 +7,14 @@
 ## 第一步：准备环境和模型
 
 - Kubernetes >= 1.30、Linux amd64 GPU 节点，已安装 KAITO、Blob CSI，开启 OIDC issuer / Azure Workload Identity。
-- 先按 [ModelMirror + Streaming 指南](../website/docs/model-mirror-streaming.md) 在 `kaito-workspace` 验证同一个 safetensors 模型；保留已有 StorageClass、streaming identity 和控制器安装配置。
+- 先按 [ModelMirror + Streaming 指南](../website/docs/model-mirror-streaming.md) 在 `default` 验证同一个 safetensors 模型；保留已有 StorageClass、streaming identity 和控制器安装配置。
 - 构建机需要 Docker/buildx、镜像仓库推送权限；集群需要相应拉取权限。安装 Racer 的管理员需要创建 CRD、ClusterRole、webhook、DaemonSet、ClusterCache 等权限。
 - Racer dataplane 需要可用的 `io_uring`，以 privileged/root 运行，使用 `/run/racer`、`/var/lib/racer/{identity,slabs}`、`/dev` hostPath；应用 sidecar 也需要 hostPath。只对这些受信工作负载授权，**不要关闭全局安全策略**。
 
 ```bash
-kubectl create namespace kaito-workspace --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n kaito-workspace get modelmirrors \
+# default is built in; do not recreate or delete it.
+kubectl get namespace default
+kubectl -n default get modelmirrors \
   -o custom-columns='NAME:.metadata.name,MODE:.spec.mode,MODEL:.spec.source.modelID,PHASE:.status.phase'
 export MIRROR_NAME=YOUR_READY_MANAGED_MODEL_MIRROR
 # 同名 PVC → 已绑定 PV；仅解析本分支使用的 Managed Blob CSI 路径。
@@ -25,11 +26,11 @@ def get(*args):
     return json.loads(subprocess.check_output(['kubectl', *args, '-o', 'json']))
 
 name = os.environ['MIRROR_NAME']
-mirror = get('-n', 'kaito-workspace', 'get', 'modelmirror', name)
+mirror = get('-n', 'default', 'get', 'modelmirror', name)
 assert mirror['spec'].get('mode', 'Managed') == 'Managed', '需要 Managed mirror'
 assert mirror['status'].get('phase') == 'Ready', '先等待 mirror Ready'
 assert mirror['spec']['source']['modelID'] == 'Qwen/Qwen3-Coder-30B-A3B-Instruct', '请选择本次 Qwen 模型的 mirror'
-pvc = get('-n', 'kaito-workspace', 'get', 'pvc', name)
+pvc = get('-n', 'default', 'get', 'pvc', name)
 assert pvc['status'].get('phase') == 'Bound', 'PVC 尚未 Bound'
 pv_name = pvc['spec'].get('volumeName')
 assert pv_name, 'PVC 未关联 PV'
@@ -100,7 +101,7 @@ kubectl -n unbounded-system rollout status deployment/unbounded-operator --timeo
 kubectl wait --for=condition=Established crd/clustercaches.racer.unbounded-cloud.io --timeout=5m
 ```
 
-operator 留在 `unbounded-system`，应用仍在 `kaito-workspace`。**此时没有 `daemonset/racer` 是正常的**：它在首次创建 ClusterCache 后才部署。官方镜像为 `ghcr.io/azure/{unbounded-operator,racer,racer-object}:v0.27.0`；[release BOM](https://github.com/Azure/unbounded/releases/download/v0.27.0/unbounded-release-bom-v0.27.0.json) digest 已与 GHCR 匿名 manifest 核对，CLI 包已与官方 checksums 核对（不等于执行过 cosign 签名验证）。无需私有 Racer 源码；管理机/集群需能访问 GitHub/GHCR，受限网络可由管理员将同版本镜像同步到可访问的仓库，并使用 CLI 的 `--image-registry`。
+operator 留在 `unbounded-system`，应用仍在 `default`。**此时没有 `daemonset/racer` 是正常的**：它在首次创建 ClusterCache 后才部署。官方镜像为 `ghcr.io/azure/{unbounded-operator,racer,racer-object}:v0.27.0`；[release BOM](https://github.com/Azure/unbounded/releases/download/v0.27.0/unbounded-release-bom-v0.27.0.json) digest 已与 GHCR 匿名 manifest 核对，CLI 包已与官方 checksums 核对（不等于执行过 cosign 签名验证）。无需私有 Racer 源码；管理机/集群需能访问 GitHub/GHCR，受限网络可由管理员将同版本镜像同步到可访问的仓库，并使用 CLI 的 `--image-registry`。
 
 ### 2.3 GPU 节点 host：确认目标 NVMe
 
@@ -377,11 +378,11 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
 3. **添加或修改 `--racer-cache-bindings`**：下面整个单引号字符串是 `args` 中的**一项**。若已有该参数，保留其它 binding，将本 binding 合并到同一个 JSON 数组，不要增加第二条同名参数。
 
    ```yaml
-   - '--racer-cache-bindings=[{"namespace":"kaito-workspace","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer","immutable":true}]'
+   - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer","immutable":true}]'
    ```
 
    保存前替换所有占位符：
-   - `namespace` 是**模型 Workspace 的 namespace**，此例为 `kaito-workspace`，不是控制器或 Racer 所在的 namespace。
+   - `namespace` 是**模型 Workspace 的 namespace**，此例为 `default`，不是控制器或 Racer 所在的 namespace。
    - `account` / `container` 使用第一步从 Ready ModelMirror 解析出的真实存储位置，`cacheName` 使用第二步已创建的 ClusterCache 名称。控制器按 Workspace namespace 和实际 account/container 匹配；启用 Racer 却无匹配项会报错。
    - `objectImage` 是公开的 Racer v0.27.0 sidecar 镜像，保持与 Racer server 相同版本，不是 KAITO 控制器镜像。
    - `runtimeImage` 填第三步打印的 `$RACER_STREAMING_IMAGE` **实际值**，即含 Racer provider 的推理镜像；也可使用该镜像对应的不可变 digest。不要填控制器镜像或普通未加入 provider 的 base 镜像，不使用 `latest`。
@@ -412,10 +413,10 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" logs deployment/"$KAITO_DEPLOYMENT" \
 
 ### 5.1 准备模型、身份和空闲 GPU
 
-完成第三、四步后，先编辑 [Workspace 示例](../examples/racer-model-streaming-poc.yaml)：填写 `model-reader` 的 client ID，确认 preset/GPU；该 identity 必须有 FIC subject **`system:serviceaccount:kaito-workspace:model-reader`** 和第一步要求的 Blob 读取权限。示例中的 Namespace/ServiceAccount 只在首次准备时单独创建或经审阅后更新，不在每轮测试中覆盖已有身份配置。
+完成第三、四步后，先编辑 [Workspace 示例](../examples/racer-model-streaming-poc.yaml)：填写 `model-reader` 的 client ID，确认 preset/GPU；该 identity 必须有 FIC subject **`system:serviceaccount:default:model-reader`** 和第一步要求的 Blob 读取权限。旧 namespace 对应的 FIC subject 不适用于 `default`，需单独核对并配置正确的 federation。`default` namespace 已存在，无需重新创建，也不要在清理时删除它。示例中的 ServiceAccount 只在首次准备时创建或经审阅后更新，不在每轮测试中覆盖已有身份配置。
 
 ```bash
-export NS=kaito-workspace
+export NS=default
 export GPU_NODE=YOUR_VERIFIED_IDLE_A100_NODE
 export MODEL=Qwen/Qwen3-Coder-30B-A3B-Instruct
 export BENCH_ID=$(date -u +%Y%m%d%H%M%S)

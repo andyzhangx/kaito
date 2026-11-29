@@ -2,10 +2,11 @@
 # Qwen3-Coder has ~30B total weights, not 3B; verify VRAM, KV cache and context limits.
 # Install and authorize Racer independently using the deployment guide.
 # Configure the existing controller with kubectl edit deployment; see guide step 4.
+# default already exists; never delete this namespace during cleanup.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: kaito-workspace
+  name: default
 ---
 # This inference identity is separate from Racer's Azure origin identity.
 # Configure its federated identity credential before creating the Workspace.
@@ -13,7 +14,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: model-reader
-  namespace: kaito-workspace
+  namespace: default
   annotations:
     azure.workload.identity/client-id: APP_MANAGED_IDENTITY_CLIENT_ID
 ---
@@ -21,7 +22,7 @@ apiVersion: kaito.sh/v1beta1
 kind: Workspace
 metadata:
   name: racer-model
-  namespace: kaito-workspace
+  namespace: default
   annotations:
     kaito.sh/model-cache: racer
     kaito.sh/runtime: vllm
