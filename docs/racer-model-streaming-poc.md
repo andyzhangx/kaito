@@ -359,7 +359,7 @@ printf 'Controller image: %s\nRuntime image: %s\n' \
 kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
 ```
 
-`KAITO_CONTROLLER_NAMESPACE` 保持原安装值，不是要求移动控制器；`KAITO_CONTROLLER_CONTAINER` 必须是上面确认的 workspace 控制器容器，不是同 Pod 中的其它 sidecar。
+`KAITO_CONTROLLER_NAMESPACE` 保持原安装值，不是要求移动控制器；`KAITO_CONTROLLER_CONTAINER` 必须是上面确认的 workspace 控制器容器，不是同 Pod 中的其它 sidecar。例如，现有控制器是 `kaito-workspace/workspace` 时，控制器 namespace 仍为 `kaito-workspace`，Deployment 名仍为 `workspace`；只有下面 binding 中用于匹配模型 Workspace 的 `namespace` 使用 `default`。
 
 ### 4.2 修改控制器容器的 image 和 args
 
@@ -388,6 +388,8 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
    - `runtimeImage` 填第三步打印的 `$RACER_STREAMING_IMAGE` **实际值**，即含 Racer provider 的推理镜像；也可使用该镜像对应的不可变 digest。不要填控制器镜像或普通未加入 provider 的 base 镜像，不使用 `latest`。
    - `immutable: true` 是管理员承诺不覆盖已存在的模型 blob key，不会自动启用 Azure Blob 不可变策略。本 provider ABI 不携带 ETag；更新模型应使用新容器或 revision 前缀，避免命中旧缓存。
 
+**已有安装从 `kaito-workspace` 迁移模型 Workspace 到 `default` 时**：如果控制器镜像、feature gates 和其它 binding 字段已经正确，只修改对应 JSON 对象的 `"namespace":"kaito-workspace"` 为 `"namespace":"default"`，不要重复添加该参数，也不要改控制器 Deployment 的 `metadata.namespace`。先重新按第一步解析 `default` 中 Ready ModelMirror 的实际 account/container；只有确认仍指向相同存储位置时才能保留原值。其它 Workspace 使用的 binding 保持不变。修改示例 YAML 并不会自动更新已运行控制器的参数。
+
 **保留全部其它配置**，尤其是已有的 `--default-model-mirror-storage-class`、`--default-streaming-service-account`、其它启动参数、ServiceAccount、Workload Identity 标签/环境变量、镜像拉取配置和调度约束。开启 feature gates 并不让所有 Workspace 自动使用 Racer，具体 Workspace 仍需第五步的 `kaito.sh/model-cache: racer` annotation。
 
 ### 4.3 检查控制器更新
@@ -404,6 +406,16 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" logs deployment/"$KAITO_DEPLOYMENT" \
 ```
 
 确认新镜像/参数已生效，且没有 unknown flag、binding 校验失败或镜像拉取失败。失败时停止第五步，检查新 Pod 的 events/logs，并根据备份审阅恢复本次修改的字段。控制器 rollout 成功不等于模型已经通过 Racer 加载，仍需完成第五步的真实推理和性能验证。
+
+若已有 `default/racer-model` 停在 Pending，报错 `no administrator Racer binding for workspace namespace and resolved Azure account/container`，检查的是 **Workspace namespace + 实际 Azure account/container 三者是否同时匹配**，不是控制器所在 namespace。更新参数并完成 rollout 后，现有 Workspace 会重新协调，无需为了修复 binding 删除重建：
+
+```bash
+kubectl -n default get workspace racer-model \
+  -o jsonpath='{range .status.conditions[*]}{.type}{": "}{.status}{" - "}{.message}{"\n"}{end}'
+kubectl -n default get pods -o wide
+```
+
+binding 错误消失只代表通过了这一项检查。若新推理 Pod 仍 Pending，继续查看 Pod events，并按第二步核对目标 GPU 节点的 NVMe 准备、`kaito.sh/racer-nvme=true` 标签和 Racer DaemonSet 覆盖情况。自动新建或替换的 GPU 节点未必继承这些准备；不要仅为消除 Pending 就盲目打标签或格式化磁盘。身份联邦仍需单独核对第五步的 `system:serviceaccount:default:model-reader`。
 
 ## 第五步：用真实模型验证推理和性能
 
