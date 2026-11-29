@@ -105,32 +105,39 @@ operator 留在 `unbounded-system`，应用仍在 `default`。**此时没有 `da
 
 ### 2.3 GPU 节点 host：确认目标 NVMe
 
-下面使用已检查的 A100 节点及设备作为示例；**Racer raw-device 会覆盖磁盘内容，须先由所有者确认该盘专供可丢弃缓存并批准使用**。不得使用 OS/ephemeral OS、kubelet、containerd、模型或 PV 已占用的盘。
+先核对目标 GPU 节点的实际设备，不要复制其他节点的磁盘序列号；**Racer raw-device 会覆盖磁盘内容，须先由所有者确认匹配的每块盘均专供可丢弃缓存并批准使用**。不得使用 OS/ephemeral OS、kubelet、containerd、模型或 PV 已占用的盘，也不得与 local CSI 等组件共用同一块裸盘。
 
 在该 GPU 节点的 **host shell** 只读检查：
 
 ```bash
-DEVICE=/dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk_2fe19d8b05b600000001
-readlink -f "$DEVICE" # 当前节点应为 /dev/nvme0n1
+ls -l /dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk_*
+DEVICE=/dev/disk/by-id/YOUR_VERIFIED_NVME_DISK_ID
+readlink -f "$DEVICE" # 核对实际设备，不假定一定是 /dev/nvme0n1
 lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS "$DEVICE"
 ls -l "/sys/class/block/$(basename "$(readlink -f "$DEVICE")")/holders"
 swapon --show
 ```
 
-无挂载不等于可安全覆盖，仍需确认无分区、holders、进程占用或其他用途。v0.27.0 还要求设备首尾各 1 MiB 全零；不满足时停止并另行申请清理批准，本节不执行擦盘。`...000001` 与 `...000001_1` 是同一 `/dev/nvme0n1` 的两个别名，选前者即可。
+无挂载不等于可安全覆盖，仍需确认无分区、文件系统签名、holders、swap、进程占用或其他用途。v0.27.0 还要求设备首尾各 1 MiB 全零；不满足时停止并另行申请清理批准，本节不执行擦盘。对于同一设备的 `<serial>` 与 `<serial>_1` 别名，只选择前者；逐块核对下方正则匹配的所有设备。
 
-### 2.4 管理机：设置固定正则并限制调度
+### 2.4 管理机：设置型号限定的正则并限制调度
 
-**仅在完成上述确认后**，在管理机直接设置精确表达式，无需动态生成：
+**仅在完成上述确认后**，在管理机设置保留型号前缀、允许序列号变化的表达式。先审阅已有 annotation/label，再使用 `--overwrite` 更新：
 
 ```bash
-GPU_NODE=aks-ws4fd45a3ae-15362417-vmss000000
+GPU_NODE=YOUR_VERIFIED_GPU_NODE
+kubectl get node "$GPU_NODE" -o yaml
 kubectl annotate node "$GPU_NODE" \
-  'racer.unbounded-cloud.io/block-devices=^nvme-Microsoft_NVMe_Direct_Disk_2fe19d8b05b600000001$'
-kubectl label node "$GPU_NODE" kaito.sh/racer-nvme=true
+  'racer.unbounded-cloud.io/block-devices=^nvme-Microsoft_NVMe_Direct_Disk_[0-9a-fA-F]+$' \
+  --overwrite
+kubectl label node "$GPU_NODE" kaito.sh/racer-nvme=true --overwrite
 ```
 
-正则匹配 `/host/dev/disk/by-id` 的 basename，不带路径。**节点名和序列号仅适用于当前示例**，其他节点或重建后需重新核对，勿改成 `nvme-.*`。不加 `--overwrite`，已有配置冲突时先审阅。必须在首次创建 cache 前完成；设备选择仅在 dataplane 启动时读取。
+正则匹配 `/host/dev/disk/by-id` 的 basename，不带路径。`[0-9a-fA-F]+` 匹配十六进制序列号，避免节点更换后仍绑定旧磁盘 ID；不匹配 `_1` 重复别名、`-part1` 分区或其他磁盘型号。**这会选择所有匹配的 NVMe 磁盘，不保证只选择一块**。如果只有部分磁盘获准使用，应继续使用经核验的精确 ID 白名单，不要使用此宽泛表达式；勿改成 `nvme-.*`。
+
+节点删除重建后仍需重新执行磁盘审核及 annotation/label 配置；正则不会自动给新节点添加这些元数据。首次安装时应在创建 cache 前完成。**v0.27.0 设备选择仅在 dataplane 启动时读取**：已有 Racer Pod 不会因 annotation 更新立即切换磁盘；在磁盘使用已获批准、备份节点原配置并安排可接受的缓存服务中断后，重建目标节点的 Racer Pod，再按 2.7 节验收。不要通过删除 slab、checkpoint、identity 或格式化磁盘强制切换。
+
+诊断 `block device discovery failed; using slab files: InvalidConfiguration` 时，将节点 annotation、Racer `/debug/hardware` 的 `racer.block_device_selector`、`racer.claimed_disks` 与实际 by-id 名称逐项对照。旧序列号匹配不到新磁盘就会导致块设备选择失败；仅安装 local CSI 不能证明存在磁盘冲突。annotation 已更新但运行时仍显示旧 selector，说明尚未在该进程生效；Ready 或配置写入成功不能替代磁盘认领及对象读取验收。
 
 **调度限制仍须保留**：磁盘正则不限制 Pod 调度，其他节点没有匹配设备时可能回退到文件缓存。安装后按后文 slab 指标确认实际使用了 NVMe。
 
