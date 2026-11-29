@@ -190,7 +190,7 @@ fi
 
 本 PoC 可以复用 [KAITO Model Streaming 官方指南](https://kaito-project.github.io/kaito/docs/model-mirror-streaming/) 中的 kubelet user-assigned managed identity，并沿用同名的 `KUBELET_*`、`OIDC_ISSUER` 变量，无需再创建独立的 origin identity。
 
-**复用 identity 不等于复用 ServiceAccount/FIC。** 保留第一步 streaming ServiceAccount 的原有 FIC，它仍负责应用 metadata/listing；在同一个 identity 上，为 Racer 的 `system:serviceaccount:unbounded-system:racer` **新增另一条 FIC**，不能替换原绑定。
+**复用 identity 不等于复用 ServiceAccount/FIC。** 保留第一步 streaming ServiceAccount 的原有 FIC；在同一个 identity 上，为 Racer 的 `system:serviceaccount:unbounded-system:racer` **新增另一条 FIC**，不能替换原绑定。第五步示例显式使用 `default/model-reader` 读取应用 metadata/config/listing，因此还必须按 5.1 为它检查或新增独立 FIC。即使第一步已有 `system:serviceaccount:default:kaito-model-streamer`，也不能供 `default/model-reader` 使用；namespace 和 ServiceAccount 名称都必须精确匹配。
 
 如果仍在执行官方指南的 shell 中，可以沿用其 identity 变量。为方便重新打开 shell 后执行，下面从 2.1 的 AKS 参数恢复官方指南同名变量；必须使用第一步 Model Streaming 所在的同一个集群：
 
@@ -426,6 +426,65 @@ binding 错误消失只代表通过了这一项检查。若新推理 Pod 仍 Pen
 ### 5.1 准备模型、身份和空闲 GPU
 
 完成第三、四步后，先编辑 [Workspace 示例](../examples/racer-model-streaming-poc.yaml)：填写 `model-reader` 的 client ID，确认 preset/GPU；该 identity 必须有 FIC subject **`system:serviceaccount:default:model-reader`** 和第一步要求的 Blob 读取权限。旧 namespace 对应的 FIC subject 不适用于 `default`，需单独核对并配置正确的 federation。`default` namespace 已存在，无需重新创建，也不要在清理时删除它。示例中的 ServiceAccount 只在首次准备时创建或经审阅后更新，不在每轮测试中覆盖已有身份配置。
+
+#### 5.1.1 为实际推理 ServiceAccount 检查并配置 FIC
+
+本示例的 `kaito.sh/streaming-service-account: model-reader` 显式选择 `default/model-reader`；控制器的 `--default-streaming-service-account=kaito-model-streamer` 不会覆盖这个选择。**同一个 kubelet managed identity 可以有多条 FIC，但不同 ServiceAccount 不能共用同一个 subject：**
+
+| ServiceAccount / FIC subject | 用途 |
+| --- | --- |
+| `system:serviceaccount:default:kaito-model-streamer` | 若原有 Model Streaming 使用该 SA，保留其 FIC |
+| `system:serviceaccount:default:model-reader` | 本 PoC 推理 Pod 的 Azure metadata/config/listing，必须匹配 |
+| `system:serviceaccount:unbounded-system:racer` | Racer Azure origin，第二步配置，不能替代推理 Pod 的 FIC |
+
+下面以复用 2.5 的 **kubelet user-assigned managed identity** 为例。它是 Azure managed identity，使用 `az identity federated-credential` 管理绑定，不是去修改 Entra App Registration。必须在已登录正确 tenant、对该 identity 有 FIC 管理权限的管理机执行；只有 kubeconfig 不足以修改 Azure FIC。若选择了独立的推理 identity，应改查并配置那个 identity，不能把 FIC 加到错误的 kubelet identity 上。
+
+沿用 2.5 的变量；重新打开 shell 时先重新执行其中的 identity/OIDC 查询，再检查现有 FIC：
+
+```bash
+: "${KUBELET_RESOURCE_ID:?}" "${KUBELET_CLIENT_ID:?}" \
+  "${KUBELET_IDENTITY_RG:?}" "${KUBELET_IDENTITY_NAME:?}" "${OIDC_ISSUER:?}"
+KUBELET_IDENTITY_SUBSCRIPTION=$(echo "$KUBELET_RESOURCE_ID" | cut -d/ -f3)
+: "${KUBELET_IDENTITY_SUBSCRIPTION:?}"
+printf 'Expected model-reader client ID: %s\nExpected issuer: %s\n' \
+  "$KUBELET_CLIENT_ID" "$OIDC_ISSUER"
+az identity federated-credential list \
+  --subscription "$KUBELET_IDENTITY_SUBSCRIPTION" \
+  --resource-group "$KUBELET_IDENTITY_RG" \
+  --identity-name "$KUBELET_IDENTITY_NAME" \
+  --query '[].{name:name,subject:subject,issuer:issuer,audiences:audiences}' \
+  -o json
+```
+
+**先检查输出再决定是否创建**：必须有 subject 为 `system:serviceaccount:default:model-reader`、issuer 与当前集群 `$OIDC_ISSUER` 完全一致（包括末尾 `/`）、audience 为 `api://AzureADTokenExchange` 的条目。已有完全匹配条目时跳过创建，不要求它使用下面的名称。查询失败时停止；只有确认缺少匹配条目，且 `kaito-default-model-reader` 名称未被使用，才执行：
+
+```bash
+az identity federated-credential create \
+  --subscription "$KUBELET_IDENTITY_SUBSCRIPTION" \
+  --resource-group "$KUBELET_IDENTITY_RG" \
+  --identity-name "$KUBELET_IDENTITY_NAME" \
+  --name kaito-default-model-reader \
+  --issuer "$OIDC_ISSUER" \
+  --subject system:serviceaccount:default:model-reader \
+  --audiences api://AzureADTokenExchange
+```
+
+若同名条目已存在但内容不匹配，停止并审阅其用途，不直接覆盖。保留原有 streaming、Racer 和其它组件的 FIC。将 Workspace 示例中 `model-reader` 的 `azure.workload.identity/client-id` 填为实际 `$KUBELET_CLIENT_ID`；已经存在的 SA 也要核对，不要仅创建 FIC 却保留了另一个 identity 的 client ID。复用身份的权限边界仍见 2.5；新增 FIC 不会缩小 kubelet identity 原有权限，也不需要因此再次授予相同 Blob RBAC。
+
+**排查 `AADSTS700213` / CrashLoopBackOff：** 如果主容器日志提示 `No matching federated identity record found for presented assertion subject 'system:serviceaccount:default:model-reader'`，是该身份的联邦匹配失败，不是控制器 Racer binding，也不是已经证明的 Blob RBAC 拒绝。vLLM 启动阶段列举 Blob、读取配置仍走 Azure SDK + Workload Identity；即使 ModelMirror Ready、Racer sidecar 和 DaemonSet Ready，缺少这条 FIC 仍会让推理进程以认证异常退出。
+
+对于已经存在的 `default/racer-model-0`，修正 FIC 并等待传播/容器自动重试后，用下面命令检查；首次部署尚无该 Pod 时跳过。不需要为修复 FIC 删除 Workspace，也不需要修改控制器 binding。先确认认证错误消失，再验证实际 Blob 读取、模型加载和推理 Ready，不能把 FIC 创建成功等同于完整验收。
+
+```bash
+kubectl -n default get serviceaccount model-reader \
+  -o jsonpath='{.metadata.annotations.azure\.workload\.identity/client-id}{"\n"}'
+kubectl -n default get pod racer-model-0 \
+  -o jsonpath='{.spec.serviceAccountName}{"\n"}'
+kubectl -n default logs racer-model-0 -c racer-model --tail=100
+kubectl -n default get pod racer-model-0
+```
+
+#### 5.1.2 检查空闲 GPU 并准备测试配置
 
 ```bash
 export NS=default

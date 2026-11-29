@@ -8,8 +8,12 @@ kind: Namespace
 metadata:
   name: default
 ---
-# This inference identity is separate from Racer's Azure origin identity.
-# Configure its federated identity credential before creating the Workspace.
+# Inference and Racer origin use different ServiceAccounts/FIC subjects;
+# they may reuse the same managed identity (including the kubelet identity).
+# This SA needs subject system:serviceaccount:default:model-reader.
+# A FIC for default:kaito-model-streamer or unbounded-system:racer is not a match.
+# For kubelet identity reuse, set the client ID below to KUBELET_CLIENT_ID.
+# Configure/check the FIC before creating the Workspace; see guide section 5.1.1.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
