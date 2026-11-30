@@ -36,6 +36,9 @@ type provider struct {
 	attempts                     int
 	slots                        chan struct{}
 	client                       *http.Client
+	// pages is nil when KAITO_RACER_PAGE_CACHE_PAGES=0 and every read is
+	// forwarded to Racer as is.
+	pages *pageCache
 }
 
 func newProvider(getenv func(string) string) (*provider, error) {
@@ -55,28 +58,36 @@ func newProvider(getenv func(string) string) (*provider, error) {
 	if !validName(account, 3, 24, false) || !validName(container, 3, 63, true) {
 		return nil, errors.New("valid KAITO_RACER_ACCOUNT and KAITO_RACER_CONTAINER are required")
 	}
-	readInt := func(key string, def, max int) (int, error) {
+	readInt := func(key string, def, min, max int) (int, error) {
 		v := getenv(key)
 		if v == "" {
 			return def, nil
 		}
 		n, e := strconv.Atoi(v)
-		if e != nil || n < 1 || n > max {
+		if e != nil || n < min || n > max {
 			return 0, fmt.Errorf("invalid %s", key)
 		}
 		return n, nil
 	}
-	ms, err := readInt("KAITO_RACER_TIMEOUT_MS", 30000, 300000)
+	ms, err := readInt("KAITO_RACER_TIMEOUT_MS", 30000, 1, 300000)
 	if err != nil {
 		return nil, err
 	}
-	attempts, err := readInt("KAITO_RACER_MAX_ATTEMPTS", 3, 5)
+	attempts, err := readInt("KAITO_RACER_MAX_ATTEMPTS", 3, 1, 5)
 	if err != nil {
 		return nil, err
 	}
-	concurrency, err := readInt("KAITO_RACER_MAX_CONCURRENCY", 16, 64)
+	concurrency, err := readInt("KAITO_RACER_MAX_CONCURRENCY", 16, 1, 64)
 	if err != nil {
 		return nil, err
+	}
+	cachePages, err := readInt("KAITO_RACER_PAGE_CACHE_PAGES", defaultPageCachePages, 0, 1024)
+	if err != nil {
+		return nil, err
+	}
+	var pages *pageCache
+	if cachePages > 0 {
+		pages = newPageCache(racerPageBytes, cachePages)
 	}
 	transport := &http.Transport{
 		// Never use HTTP_PROXY, a credential-bearing proxy, or upstream Azure.
@@ -88,6 +99,7 @@ func newProvider(getenv func(string) string) (*provider, error) {
 	return &provider{endpoint: strings.TrimSuffix(endpoint, "/"), account: account, container: container,
 		timeout: time.Duration(ms) * time.Millisecond, attempts: attempts, slots: make(chan struct{}, concurrency),
 		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		pages:  pages,
 	}, nil
 }
 
@@ -133,20 +145,33 @@ func (p *provider) read(account, container, blob string, offset uint64, dst []by
 	if offset > max || uint64(len(dst))-1 > max-offset {
 		return errors.New("range overflow")
 	}
-	end := offset + uint64(len(dst)) - 1
+	end := offset + uint64(len(dst))
+	address := p.endpoint + "/" + container + "/" + escaped
 	// One bounded deadline includes queueing, all attempts and backoff.
 	ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
 	defer cancel()
+	if p.pages == nil {
+		_, err = p.fetch(ctx, address, offset, dst, false)
+		return err
+	}
+	return p.readPages(ctx, address, offset, end, dst)
+}
+
+// fetch reads [start, start+len(dst)) into dst with one Range request, retried
+// on transient failures. With toEOF, Racer may end the range early at the end
+// of the blob, and fetch returns how many bytes it wrote.
+func (p *provider) fetch(ctx context.Context, address string, start uint64, dst []byte, toEOF bool) (int, error) {
 	select {
 	case p.slots <- struct{}{}:
 		defer func() { <-p.slots }()
 	case <-ctx.Done():
-		return errors.New("Racer read queue deadline exceeded")
+		return 0, errors.New("Racer read queue deadline exceeded")
 	}
+	var err error
 	for attempt := 0; attempt < p.attempts; attempt++ {
-		retry, readErr := p.readOnce(ctx, p.endpoint+"/"+container+"/"+escaped, offset, end, dst)
+		n, retry, readErr := p.readOnce(ctx, address, start, dst, toEOF)
 		if readErr == nil {
-			return nil
+			return n, nil
 		}
 		err = readErr
 		if !retry || attempt+1 == p.attempts {
@@ -161,22 +186,23 @@ func (p *provider) read(account, container, blob string, offset uint64, dst []by
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return errors.New("Racer read deadline exceeded")
+			return 0, errors.New("Racer read deadline exceeded")
 		}
 	}
-	return err
+	return 0, err
 }
 
-func (p *provider) readOnce(ctx context.Context, address string, start, end uint64, dst []byte) (bool, error) {
+func (p *provider) readOnce(ctx context.Context, address string, start uint64, dst []byte, toEOF bool) (int, bool, error) {
+	end := start + uint64(len(dst)) - 1
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
 	if err != nil {
-		return false, errors.New("cannot construct Racer request")
+		return 0, false, errors.New("cannot construct Racer request")
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("Accept-Encoding", "identity")
 	resp, err := p.client.Do(req)
 	if err != nil {
-		return ctx.Err() == nil, errors.New("Racer connection failed")
+		return 0, ctx.Err() == nil, errors.New("Racer connection failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent {
@@ -186,41 +212,48 @@ func (p *provider) readOnce(ctx context.Context, address string, start, end uint
 		if resp.Header.Get("Retry-After") != "" {
 			retry = false
 		}
-		return retry, fmt.Errorf("Racer returned HTTP %d", resp.StatusCode)
+		return 0, retry, fmt.Errorf("Racer returned HTTP %d", resp.StatusCode)
 	}
 	values := resp.Header.Values("Content-Range")
-	if len(values) != 1 || !validContentRange(values[0], start, end) {
-		return false, errors.New("invalid Racer Content-Range")
+	if len(values) != 1 {
+		return 0, false, errors.New("invalid Racer Content-Range")
+	}
+	length, ok := validContentRange(values[0], start, end, toEOF)
+	if !ok {
+		return 0, false, errors.New("invalid Racer Content-Range")
 	}
 	if encoding := resp.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
-		return false, errors.New("unexpected Racer content encoding")
+		return 0, false, errors.New("unexpected Racer content encoding")
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != int64(len(dst)) {
-		return false, errors.New("Racer content length mismatch")
+	if resp.ContentLength >= 0 && uint64(resp.ContentLength) != length {
+		return 0, false, errors.New("Racer content length mismatch")
 	}
 	// Write into the caller buffer without a second full-weight allocation. On
 	// failure the ABI returns -1; callers MUST discard all bytes from this read.
-	if _, err = io.ReadFull(resp.Body, dst); err != nil {
-		return false, errors.New("incomplete Racer range")
+	if _, err = io.ReadFull(resp.Body, dst[:length]); err != nil {
+		return 0, false, errors.New("incomplete Racer range")
 	}
 	var extra [1]byte
 	if n, e := io.ReadFull(resp.Body, extra[:]); n != 0 || e != io.EOF {
-		return false, errors.New("Racer response exceeds requested range or did not finish")
+		return 0, false, errors.New("Racer response exceeds requested range or did not finish")
 	}
-	return false, nil
+	return int(length), false, nil
 }
 
-func validContentRange(value string, start, end uint64) bool {
+// validContentRange checks a Content-Range header against the requested
+// [start, end] and returns the number of bytes it covers. With toEOF, the
+// range may stop early, but only at the last byte of the blob.
+func validContentRange(value string, start, end uint64, toEOF bool) (uint64, bool) {
 	if !strings.HasPrefix(value, "bytes ") {
-		return false
+		return 0, false
 	}
 	parts := strings.Split(strings.TrimPrefix(value, "bytes "), "/")
 	if len(parts) != 2 {
-		return false
+		return 0, false
 	}
 	bounds := strings.Split(parts[0], "-")
 	if len(bounds) != 2 {
-		return false
+		return 0, false
 	}
 	parse := func(s string) (uint64, error) {
 		if s == "" {
@@ -236,7 +269,13 @@ func validContentRange(value string, start, end uint64) bool {
 	a, e1 := parse(bounds[0])
 	b, e2 := parse(bounds[1])
 	total, e3 := parse(parts[1])
-	return e1 == nil && e2 == nil && e3 == nil && a == start && b == end && b < total
+	if e1 != nil || e2 != nil || e3 != nil || a != start || b < a || b >= total {
+		return 0, false
+	}
+	if b != end && !(toEOF && b < end && b == total-1) {
+		return 0, false
+	}
+	return b - a + 1, true
 }
 
 var processProvider struct {
