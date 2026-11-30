@@ -24,13 +24,22 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 
+PATTERN = bytes(range(251))
+PAGE = 16 * 1024 * 1024
+
+
+def payload(start, end):
+    off, n = start % 251, end - start + 1
+    return (PATTERN * ((off + n) // 251 + 1))[off:off + n]
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     requests = []
 
     def do_GET(self):
         Handler.requests.append((self.path, dict(self.headers)))
         start, end = map(int, self.headers['Range'][6:].split('-'))
-        data = bytes(i % 251 for i in range(start, end + 1))
+        data = payload(start, end)
         if self.path.endswith('/forbidden'):
             self.send_response(403)
             self.end_headers()
@@ -41,7 +50,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             data = data[:-1]
         self.send_header('Content-Length', str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except ConnectionError:
+            # The provider drops a response as soon as it sees a bad length.
+            pass
 
     def log_message(self, *_):
         pass
@@ -82,6 +95,18 @@ class ABI(unittest.TestCase):
             self.assertEqual(n, size, error)
             self.assertEqual(data, bytes(i % 251 for i in range(start, start+size)))
             self.assertEqual(error, b'')
+
+    def test_page_aligned_requests(self):
+        count = len(Handler.requests)
+        n, data, error = self.read(name=b'aligned', start=PAGE - 2, size=8)
+        self.assertEqual(n, 8, error)
+        self.assertEqual(data, payload(PAGE - 2, PAGE + 5))
+        ranges = sorted(h['Range'] for _, h in Handler.requests[count:])
+        self.assertEqual(ranges, [f'bytes=0-{PAGE - 1}', f'bytes={PAGE}-{2 * PAGE - 1}'])
+        # Both pages are cached: the next read inside them sends no request.
+        count = len(Handler.requests)
+        self.assertEqual(self.read(name=b'aligned', start=PAGE + 6, size=8)[0], 8)
+        self.assertEqual(len(Handler.requests), count)
 
     def test_refuse_account(self):
         count = len(Handler.requests)
