@@ -1,6 +1,7 @@
 # Build from the repository root; the base must contain the audited
 # runai-model-streamer{,-azure}==0.16.0 wheel pair. No wheel replacement here.
-ARG KAITO_BASE_IMAGE
+# Keep FROM valid without build arguments; callers can override this runtime.
+ARG KAITO_BASE_IMAGE=mcr.microsoft.com/aks/kaito/kaito-base:0.7.1
 FROM golang:1.26.10-bookworm AS go-toolchain
 # Use a glibc 2.35 baseline compatible with the current bookworm preset.
 FROM ubuntu:22.04 AS provider-builder

@@ -317,7 +317,7 @@ kubectl -n unbounded-system logs "$RACER_POD" -c dataplane
 
 ## 第三步：构建并推送 KAITO 控制器和 runtime
 
-**不需要新建专用 base 镜像。** 复用已有、可拉取的兼容 KAITO vLLM runtime（保留 Ray/vLLM 环境，包含 `runai-model-streamer` 和 `runai-model-streamer-azure` **均为 0.16.0**）。下例使用与本分支 `base_images.yaml` 一致、已在 MCR 发布的 `0.6.3`。这里只构建控制器和加入 provider 的派生 runtime。Dockerfile 会检查 ABI；已确认该 tag 存在，但尚未实际构建验证其兼容性。
+**不需要新建专用 base 镜像。** 复用已有、可拉取的兼容 KAITO vLLM runtime（保留 Ray/vLLM 环境，包含 `runai-model-streamer` 和 `runai-model-streamer-azure` **均为 0.16.0**）。下例使用已在 MCR 发布的 `0.7.1`，与 Racer Dockerfile 的默认基础镜像一致；这里只构建控制器和加入 provider 的派生 runtime，不修改本分支其他 preset 的基础镜像配置。Dockerfile 会执行 runtime/ABI 检查；构建通过后仍需验证镜像中的健康检查脚本及集群中的完整推理。
 
 ```bash
 git clone --branch poc/racer-model-streaming https://github.com/andyzhangx/kaito.git
@@ -325,7 +325,7 @@ cd kaito
 export REGISTRY=YOUR_REGISTRY
 export OUTPUT_TYPE=type=docker ARCH=amd64 PLATFORMS=linux/amd64
 export VERSION=0.13.0-racer
-export EXISTING_RUNTIME_BASE=mcr.microsoft.com/aks/kaito/kaito-base:0.6.3
+export EXISTING_RUNTIME_BASE=mcr.microsoft.com/aks/kaito/kaito-base:0.7.1
 export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:$VERSION"
 make docker-build-workspace ARCH=amd64
 docker buildx build --platform linux/amd64 --load \
@@ -336,6 +336,19 @@ docker push "$RACER_STREAMING_IMAGE"
 ```
 
 `type=docker` / `--load` 只加载本机镜像，不推送；隔离 builder 需要能从仓库读取已有 runtime。`KAITO_BASE_IMAGE` 是此 Dockerfile 实际使用的构建参数，不是要求另建镜像。Racer 自身镜像不由这些 KAITO 构建命令生成。
+
+也可以用以下 make 命令替代上面的 `docker buildx build`；基础镜像 registry 与输出镜像可以分别指定：
+
+```bash
+make docker-build-racer-streaming \
+  ARCH=amd64 PLATFORMS=linux/amd64 \
+  REGISTRY=mcr.microsoft.com/aks/kaito \
+  KAITO_BASE_IMG_NAME=kaito-base KAITO_BASE_IMG_TAG=0.7.1 \
+  RACER_STREAMING_IMAGE="$RACER_STREAMING_IMAGE" \
+  OUTPUT_TYPE=type=docker
+```
+
+**不要把 `ARG KAITO_BASE_IMAGE=...` 写进 make 命令行。** `ARG` 是 Dockerfile 指令，放在 make 命令行会被当作额外构建目标；make 目标按 `REGISTRY/KAITO_BASE_IMG_NAME:KAITO_BASE_IMG_TAG` 生成 `--build-arg`。Dockerfile 已为 `KAITO_BASE_IMAGE` 设置合法默认值，消除 `InvalidDefaultArgInFrom` 检查警告；命令行传入的 build argument 仍会覆盖默认值。默认值不会修复显式传入的不存在镜像。更新部署时使用新 tag 或 digest，避免节点复用旧镜像缓存。
 
 ## 第四步：配置现有 KAITO 控制器
 
