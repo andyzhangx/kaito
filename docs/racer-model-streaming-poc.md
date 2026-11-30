@@ -320,17 +320,26 @@ kubectl -n unbounded-system logs "$RACER_POD" -c dataplane
 **不需要新建专用 base 镜像。** 复用已有、可拉取的兼容 KAITO vLLM runtime（保留 Ray/vLLM 环境，包含 `runai-model-streamer` 和 `runai-model-streamer-azure` **均为 0.16.0**）。下例使用已在 MCR 发布的 `0.7.1`，与 Racer Dockerfile 的默认基础镜像一致；这里只构建控制器和加入 provider 的派生 runtime，不修改本分支其他 preset 的基础镜像配置。Dockerfile 会执行 runtime/ABI 检查；构建通过后仍需验证镜像中的健康检查脚本及集群中的完整推理。
 
 ```bash
+set -e # Stop on build/check failure; do not push an unchecked image.
 git clone --branch poc/racer-model-streaming https://github.com/andyzhangx/kaito.git
 cd kaito
 export REGISTRY=YOUR_REGISTRY
 export OUTPUT_TYPE=type=docker ARCH=amd64 PLATFORMS=linux/amd64
 export VERSION=0.13.0-racer
 export EXISTING_RUNTIME_BASE=mcr.microsoft.com/aks/kaito/kaito-base:0.7.1
-export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:$VERSION"
+# Use a new runtime tag for each rebuild; do not overwrite a deployed tag.
+export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:0.13.0-racer2"
 make docker-build-workspace ARCH=amd64
 docker buildx build --platform linux/amd64 --load \
   --build-arg KAITO_BASE_IMAGE="$EXISTING_RUNTIME_BASE" \
   -f docker/racer-streaming/Dockerfile -t "$RACER_STREAMING_IMAGE" .
+
+# Check provider compatibility and scripts used by the controller's probes.
+docker run --rm --entrypoint python3 "$RACER_STREAMING_IMAGE" \
+  /opt/kaito/racer/check_runtime.py
+docker run --rm --entrypoint python3 "$RACER_STREAMING_IMAGE" -c \
+  'from pathlib import Path; paths = [Path("/workspace/vllm/inference_api.py"), Path("/workspace/vllm/benchmark_entrypoint.py"), Path("/workspace/vllm/lmcache_server.py")]; missing = [str(p) for p in paths if not p.is_file()]; assert not missing, f"Missing runtime/probe scripts: {missing}"; print("Runtime/probe scripts: OK")'
+
 docker push "$REGISTRY/workspace:$VERSION"
 docker push "$RACER_STREAMING_IMAGE"
 ```
@@ -347,6 +356,8 @@ make docker-build-racer-streaming \
   RACER_STREAMING_IMAGE="$RACER_STREAMING_IMAGE" \
   OUTPUT_TYPE=type=docker
 ```
+
+使用 make 构建后，同样执行上面的 runtime/脚本检查，再推送镜像。文件存在只是基础检查，不等于 `--health-check` 在实际 Pod 环境下成功；最终还需验证探针和持续运行情况。`lmcache-mp-server` sidecar 中存在脚本，不能替代推理容器中存在同名脚本，因为 exec probe 在所属容器内执行。
 
 **不要把 `ARG KAITO_BASE_IMAGE=...` 写进 make 命令行。** `ARG` 是 Dockerfile 指令，放在 make 命令行会被当作额外构建目标；make 目标按 `REGISTRY/KAITO_BASE_IMG_NAME:KAITO_BASE_IMG_TAG` 生成 `--build-arg`。Dockerfile 已为 `KAITO_BASE_IMAGE` 设置合法默认值，消除 `InvalidDefaultArgInFrom` 检查警告；命令行传入的 build argument 仍会覆盖默认值。默认值不会修复显式传入的不存在镜像。更新部署时使用新 tag 或 digest，避免节点复用旧镜像缓存。
 
@@ -398,7 +409,7 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
 3. **添加或修改 `--racer-cache-bindings`**：下面整个单引号字符串是 `args` 中的**一项**。若已有该参数，保留其它 binding，将本 binding 合并到同一个 JSON 数组，不要增加第二条同名参数。
 
    ```yaml
-   - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer","immutable":true}]'
+   - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer2","immutable":true}]'
    ```
 
    保存前替换所有占位符：
@@ -562,7 +573,7 @@ kubectl create -f "$RESULTS/$CASE.workspace.json"
 kubectl -n "$NS" get workspace "$WS" -w
 ```
 
-看到 Ready 后退出 watch，继续以下检查；若出现 Failed、调度失败或长时间未就绪，检查事件并停止该轮，不把重试后的加载标记成“冷启动”。模型首次 mirror/download 时间要单独记录；进行性能比较前，应确认相同 ModelMirror 已 Ready，并记录对象版本/ETag/大小，不能把下载到 Blob 的时间归入 Racer 加载性能。
+看到 Ready 后退出 watch，继续以下检查；startup probe 成功后 liveness 才开始运行，因此首次 Ready、模型加载或 benchmark 成功并不代表探针正常，还需观察后续 restartCount 和 events。若出现 Failed、调度失败或长时间未就绪，检查事件并停止该轮，不把重试后的加载标记成“冷启动”。模型首次 mirror/download 时间要单独记录；进行性能比较前，应确认相同 ModelMirror 已 Ready，并记录对象版本/ETag/大小，不能把下载到 Blob 的时间归入 Racer 加载性能。
 
 ```bash
 kubectl -n "$NS" get pods -l "kaito.sh/workspace=$WS" -o wide
@@ -571,9 +582,23 @@ kubectl -n "$NS" get pods -l "kaito.sh/workspace=$WS" -o json > "$RESULTS/$CASE.
 kubectl -n "$NS" get events --sort-by=.lastTimestamp > "$RESULTS/$CASE.events.txt"
 export POD=YOUR_INFERENCE_POD APP_CONTAINER=YOUR_INFERENCE_CONTAINER
 kubectl -n "$NS" logs "$POD" -c "$APP_CONTAINER" --timestamps > "$RESULTS/$CASE.runtime.log"
+kubectl -n "$NS" get pod "$POD" \
+  -o jsonpath='{range .status.containerStatuses[*]}{.name}{" image="}{.image}{" imageID="}{.imageID}{" restarts="}{.restartCount}{"\n"}{end}'
 ```
 
-逐一检查**全部 rank**：模型、dtype/量化、并行度、vLLM 参数、GPU 型号一致。Racer runtime 应基于与 Azure 基线相同的 base **digest** 构建，记录各应用镜像的实际 `imageID` 和 vLLM/runai-model-streamer 版本；不能拿 `0.7.1` 普通 runtime 与基于 `0.6.3` 的 Racer runtime 得出缓存加速比。未对齐时只能报告各自功能验证结果。
+**模型已加载却反复重启时，先检查探针。** 已遇到的明确故障是推理容器 liveness 执行 `python3 /workspace/vllm/lmcache_server.py --health-check`，但自定义推理镜像缺少该脚本；events 同时出现 `Liveness probe failed: ... No such file or directory` 和 `Container ... failed liveness probe, will be restarted`。这是镜像/控制器探针不兼容，不应仅凭退出码 `137` 判断 OOM，也不能归因于此前的 Racer 502。
+
+```bash
+kubectl -n "$NS" get events \
+  --field-selector "involvedObject.name=$POD" --sort-by=.lastTimestamp
+kubectl -n "$NS" logs "$POD" -c "$APP_CONTAINER" --previous --timestamps
+kubectl -n "$NS" get pod "$POD" \
+  -o jsonpath='{range .status.containerStatuses[*]}{.name}{" lastState="}{.lastState}{"\n"}{end}'
+```
+
+优先重新构建包含所需脚本及依赖、与控制器探针兼容的 runtime，使用新 tag/digest 更新对应 binding，再核对生成工作负载的实际 imageID。不要只重复重启旧镜像或停用 liveness 掩盖问题。若改用 HTTP `/health`，须通过受支持的配置源实施，并确认不会丢失所需的 LMCache 健康检查；不要直接修改会被控制器覆盖的 Pod。
+
+逐一检查**全部 rank**：模型、dtype/量化、并行度、vLLM 参数、GPU 型号一致。Racer runtime 应基于与 Azure 基线相同的 base **digest** 构建，记录各应用镜像的实际 `imageID` 和 vLLM/runai-model-streamer 版本；不能拿不同 base 版本（或同 tag 不同 digest）的普通 runtime 与 Racer runtime 得出缓存加速比。未对齐时只能报告各自功能验证结果。
 
 Racer 两组必须有正确 provider env 和 `racer-object` native sidecar（`restartPolicy: Always`），挂载 `/run/racer/${CACHE_NAME}/client`，运行 `sidecar --api=azure --cache=... --listen=127.0.0.1:18080`。Azure 组应走直接 Azure，而非 Racer/本地完整权重缓存；不要关闭 ModelStreaming。不要再开启 Racer webhook 的重复注入标签。
 
