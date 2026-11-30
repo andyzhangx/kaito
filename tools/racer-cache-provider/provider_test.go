@@ -89,7 +89,7 @@ func TestRangeAndEscaping(t *testing.T) {
 	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
 	p := testProvider(t, server.URL, nil)
 	buf := make([]byte, 4)
-	if err := p.read("account123", "models-test", "model/a b?#%中.safetensors", 16777214, buf); err != nil {
+	if err := p.read("account123", "models-test", "model/a b?#%\u4e2d.safetensors", 16777214, buf); err != nil {
 		t.Fatal(err)
 	}
 	if string(buf) != "abcd" || count.Load() != 1 {

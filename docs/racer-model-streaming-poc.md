@@ -1,15 +1,15 @@
-# KAITO + Racer 模型流式加载 POC
+# KAITO + Racer Model Streaming POC
 
-> 实验分支 `poc/racer-model-streaming`，先在独立测试 AKS 集群验证。下面是部署步骤，不代表已经完成镜像构建、AKS/GPU 或冷/热缓存验收。
+> Experimental branch: `poc/racer-model-streaming`. Validate it in a dedicated AKS test cluster first. The deployment steps below do not imply that image builds, AKS/GPU validation, or cold/warm cache acceptance testing have been completed.
 
-数据路径：ModelMirror 写 Azure Blob；metadata/config/listing 仍走 Azure SDK + Workload Identity；权重 Range GET 走 **vLLM → Model Streamer → `libkaito_racer_cache.so` → 本 Pod 的 Racer sidecar → 节点缓存 → Azure origin**。不先下载整个模型，也不在故障时透明回退到 Azure。
+Data path: ModelMirror writes to Azure Blob; metadata/config/listing still use the Azure SDK + Workload Identity; weight Range GET requests follow **vLLM → Model Streamer → `libkaito_racer_cache.so` → the Racer sidecar in the same Pod → node cache → Azure origin**. The entire model is not downloaded in advance, and failures do not trigger a transparent fallback to Azure.
 
-## 第一步：准备环境和模型
+## Step 1: Prepare the environment and model
 
-- Kubernetes >= 1.30、Linux amd64 GPU 节点，已安装 KAITO、Blob CSI，开启 OIDC issuer / Azure Workload Identity。
-- 先按 [ModelMirror + Streaming 指南](../website/docs/model-mirror-streaming.md) 在 `default` 验证同一个 safetensors 模型；保留已有 StorageClass、streaming identity 和控制器安装配置。
-- 构建机需要 Docker/buildx、镜像仓库推送权限；集群需要相应拉取权限。安装 Racer 的管理员需要创建 CRD、ClusterRole、webhook、DaemonSet、ClusterCache 等权限。
-- Racer dataplane 需要可用的 `io_uring`，以 privileged/root 运行，使用 `/run/racer`、`/var/lib/racer/{identity,slabs}`、`/dev` hostPath；应用 sidecar 也需要 hostPath。只对这些受信工作负载授权，**不要关闭全局安全策略**。
+- Kubernetes >= 1.30 with Linux amd64 GPU nodes, KAITO and Blob CSI installed, and OIDC issuer / Azure Workload Identity enabled.
+- First validate the same safetensors model in `default` using the [ModelMirror + Streaming guide](../website/docs/model-mirror-streaming.md). Preserve the existing StorageClass, streaming identity, and controller installation configuration.
+- The build machine needs Docker/buildx and permission to push to the image registry; the cluster needs corresponding pull permissions. The administrator installing Racer needs permission to create CRDs, ClusterRoles, webhooks, DaemonSets, ClusterCaches, and related resources.
+- The Racer dataplane requires working `io_uring`, runs as privileged/root, and uses hostPath mounts for `/run/racer`, `/var/lib/racer/{identity,slabs}`, and `/dev`; the application sidecar also needs hostPath mounts. Grant these permissions only to these trusted workloads; **do not disable global security policies**.
 
 ```bash
 # default is built in; do not recreate or delete it.
@@ -17,8 +17,8 @@ kubectl get namespace default
 kubectl -n default get modelmirrors \
   -o custom-columns='NAME:.metadata.name,MODE:.spec.mode,MODEL:.spec.source.modelID,PHASE:.status.phase'
 export MIRROR_NAME=YOUR_READY_MANAGED_MODEL_MIRROR
-# 同名 PVC → 已绑定 PV；仅解析本分支使用的 Managed Blob CSI 路径。
-# Python 只打印 account/container，不输出可能包含 secret 引用的完整 volumeHandle。
+# Follow the same-named PVC to its bound PV; parse only the Managed Blob CSI path used by this branch.
+# Python prints only account/container, not the full volumeHandle, which may contain secret references.
 if ! STORAGE_NAMES=$(python3 - <<'PY_STORAGE'
 import json, os, re, subprocess
 
@@ -27,24 +27,24 @@ def get(*args):
 
 name = os.environ['MIRROR_NAME']
 mirror = get('-n', 'default', 'get', 'modelmirror', name)
-assert mirror['spec'].get('mode', 'Managed') == 'Managed', '需要 Managed mirror'
-assert mirror['status'].get('phase') == 'Ready', '先等待 mirror Ready'
-assert mirror['spec']['source']['modelID'] == 'Qwen/Qwen3-Coder-30B-A3B-Instruct', '请选择本次 Qwen 模型的 mirror'
+assert mirror['spec'].get('mode', 'Managed') == 'Managed', 'A Managed mirror is required'
+assert mirror['status'].get('phase') == 'Ready', 'Wait for the mirror to become Ready first'
+assert mirror['spec']['source']['modelID'] == 'Qwen/Qwen3-Coder-30B-A3B-Instruct', 'Select the mirror for the Qwen model used in this test'
 pvc = get('-n', 'default', 'get', 'pvc', name)
-assert pvc['status'].get('phase') == 'Bound', 'PVC 尚未 Bound'
+assert pvc['status'].get('phase') == 'Bound', 'PVC is not yet Bound'
 pv_name = pvc['spec'].get('volumeName')
-assert pv_name, 'PVC 未关联 PV'
+assert pv_name, 'PVC has no associated PV'
 csi = get('get', 'pv', pv_name)['spec'].get('csi', {})
-assert csi.get('driver') == 'blob.csi.azure.com', '需要 Azure Blob CSI'
+assert csi.get('driver') == 'blob.csi.azure.com', 'Azure Blob CSI is required'
 parts = csi.get('volumeHandle', '').split('#')
-assert len(parts) >= 3, '与本分支支持的 volumeHandle 格式不符'
+assert len(parts) >= 3, 'volumeHandle format does not match the format supported by this branch'
 account, container = parts[1:3]
-assert re.fullmatch(r'[a-z0-9]{3,24}', account), 'account 缺失或无效'
-assert re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', container) and '--' not in container, 'container 缺失或无效'
+assert re.fullmatch(r'[a-z0-9]{3,24}', account), 'account is missing or invalid'
+assert re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', container) and '--' not in container, 'container is missing or invalid'
 print(account, container)
 PY_STORAGE
 ); then
-  echo '无法解析存储位置；停止，不要继续部署 Racer。' >&2
+  echo 'Cannot resolve the storage location; stop and do not continue deploying Racer.' >&2
   exit 1
 fi
 read -r ACCOUNT CONTAINER <<< "$STORAGE_NAMES"
@@ -53,19 +53,19 @@ export CACHE_NAME=kaito-model-cache
 printf 'Racer origin: https://%s.blob.core.windows.net/%s\n' "$ACCOUNT" "$CONTAINER"
 ```
 
-`ACCOUNT`/`CONTAINER` **不是要求新建存储资源**：默认 StorageClass 可动态创建它们；这里把已下载模型的存储位置传给 Racer origin 和 KAITO binding。先按上表的 `MODEL` 选择与基线 Workspace 相同、Ready 的 Managed ModelMirror；尚无 mirror 时先完成普通 streaming（不加 Racer annotation）。解析方式与本分支 [WI Blob provider](../internal/inference/modelstreaming/azure/wiblob.go) 一致，不适用于任意 CSI driver/Static mirror，也不能仅靠 `volumeAttributes` 或从 PVC/模型名猜测。后续 values 中的 account/container 填这里打印的实际值。**不要覆盖已缓存的 blob key**：用新容器或 revision 前缀发布新版本；本 provider ABI 不携带 ETag，不能保证覆盖写失效。
+`ACCOUNT`/`CONTAINER` **do not mean you must create new storage resources**: the default StorageClass can provision them dynamically. Here, the storage location of the already-downloaded model is passed to the Racer origin and KAITO binding. Use `MODEL` in the output above to select a Ready Managed ModelMirror for the same model as the baseline Workspace. If no mirror exists yet, complete ordinary streaming first, without the Racer annotation. This resolution method matches this branch's [WI Blob provider](../internal/inference/modelstreaming/azure/wiblob.go); it does not support arbitrary CSI drivers or Static mirrors, and the location cannot be inferred solely from `volumeAttributes` or guessed from the PVC/model name. Use the actual account/container values printed here in the subsequent values. **Do not overwrite cached blob keys**: publish new versions using a new container or revision prefix. This provider ABI does not carry an ETag and cannot guarantee cache invalidation after overwrites.
 
-## 第二步：首次安装 Racer，并使用 GPU 节点专用 NVMe
+## Step 2: Install Racer for the first time with dedicated NVMe on GPU nodes
 
-本节只用于**尚未安装 Racer 的测试集群**，固定 **Azure/unbounded v0.27.0**（commit `75d423e09cef984d02cbd7f7d80b0c9eb5150695`）。依据该 tag 的 [Azure Blob 安装指南](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/guides/azure-blob-cache.md)、[节点/磁盘说明](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/reference/racer.md) 和 [workload overrides](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/reference/workload-overrides.md)。顺序是：检查环境 → 安装 operator → 确认磁盘 → 限定节点 → 配置 origin identity → 创建 cache → 验证。**不要提前创建 ClusterCache。**
+This section is only for **test clusters where Racer is not already installed**, pinned to **Azure/unbounded v0.27.0** (commit `75d423e09cef984d02cbd7f7d80b0c9eb5150695`). It follows that tag's [Azure Blob installation guide](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/guides/azure-blob-cache.md), [node/disk reference](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/reference/racer.md), and [workload overrides](https://github.com/Azure/unbounded/blob/v0.27.0/docs/content/reference/workload-overrides.md). Follow this order: check the environment → install the operator → verify disks → restrict nodes → configure the origin identity → create the cache → validate. **Do not create the ClusterCache ahead of this sequence.**
 
-### 2.1 管理机：确认目标集群和首次安装前提
+### 2.1 Administration machine: Verify the target cluster and first-install prerequisites
 
-以下管理命令在同一个 Linux amd64 Bash 会话执行，需要 `kubectl`、`az`、`curl`、`python3` 和第一步导出的 `ACCOUNT`、`CONTAINER`、`CACHE_NAME`。先填写 AKS 的实际订阅、资源组和名称；核对 kube-context 确实指向此 AKS，而不只是名称相似：
+Run the following administration commands in the same Linux amd64 Bash session. They require `kubectl`, `az`, `curl`, `python3`, and the `ACCOUNT`, `CONTAINER`, and `CACHE_NAME` exported in step 1. First fill in the actual AKS subscription, resource group, and name. Verify that the kube-context actually points to this AKS cluster, not merely one with a similar name:
 
 ```bash
 set -euo pipefail
-: "${ACCOUNT:?先完成第一步}" "${CONTAINER:?先完成第一步}" "${CACHE_NAME:?先完成第一步}"
+: "${ACCOUNT:?Complete step 1 first}" "${CONTAINER:?Complete step 1 first}" "${CACHE_NAME:?Complete step 1 first}"
 export AKS_SUBSCRIPTION_ID=YOUR_AKS_SUBSCRIPTION_ID
 export AKS_RESOURCE_GROUP=YOUR_AKS_RESOURCE_GROUP AKS_NAME=YOUR_AKS_NAME
 kubectl config current-context
@@ -78,11 +78,11 @@ kubectl get crds -o name
 kubectl get namespace unbounded-system --ignore-not-found
 ```
 
-**人工检查通过后再继续**：OIDC/Workload Identity 已启用；没有 Unbounded operator、Racer 工作负载或 `racer.unbounded-cloud.io` CRD。发现已有安装、残留资源或不明用途的 `unbounded-system` namespace，停止并审阅现状，不覆盖安装。查询失败（权限、网络等）也必须停止；`--ignore-not-found` 仅允许明确的 NotFound，不代表忽略所有错误。
+**Continue only after manual verification**: OIDC/Workload Identity must be enabled, with no Unbounded operator, Racer workloads, or `racer.unbounded-cloud.io` CRDs present. If an existing installation, leftover resources, or an `unbounded-system` namespace of unknown purpose is found, stop and review the current state; do not overwrite the installation. Also stop if a query fails because of permissions, networking, or other errors. `--ignore-not-found` permits only an explicit NotFound response; it does not mean all errors can be ignored.
 
-### 2.2 管理机：安装 CLI 和 operator
+### 2.2 Administration machine: Install the CLI and operator
 
-下载的是 **tar.gz**，不是裸二进制：
+The download is a **tar.gz** archive, not a standalone binary:
 
 ```bash
 RACER_INSTALL_DIR=$(mktemp -d /tmp/racer-v027.XXXXXX)
@@ -95,34 +95,34 @@ printf '%s  %s\n' \
 tar -xzf "$RACER_INSTALL_DIR/plugin.tar.gz" -C "$RACER_INSTALL_DIR"
 install -m 0755 "$RACER_INSTALL_DIR/kubectl-unbounded" "$HOME/.local/bin/kubectl-unbounded"
 export PATH="$HOME/.local/bin:$PATH"
-kubectl unbounded version # 应为 0.27.0，commit 75d423e09
+kubectl unbounded version # Expected: 0.27.0, commit 75d423e09
 kubectl unbounded install --namespace unbounded-system --timeout=5m
 kubectl -n unbounded-system rollout status deployment/unbounded-operator --timeout=5m
 kubectl wait --for=condition=Established crd/clustercaches.racer.unbounded-cloud.io --timeout=5m
 ```
 
-operator 留在 `unbounded-system`，应用仍在 `default`。**此时没有 `daemonset/racer` 是正常的**：它在首次创建 ClusterCache 后才部署。官方镜像为 `ghcr.io/azure/{unbounded-operator,racer,racer-object}:v0.27.0`；[release BOM](https://github.com/Azure/unbounded/releases/download/v0.27.0/unbounded-release-bom-v0.27.0.json) digest 已与 GHCR 匿名 manifest 核对，CLI 包已与官方 checksums 核对（不等于执行过 cosign 签名验证）。无需私有 Racer 源码；管理机/集群需能访问 GitHub/GHCR，受限网络可由管理员将同版本镜像同步到可访问的仓库，并使用 CLI 的 `--image-registry`。
+Keep the operator in `unbounded-system` and the application in `default`. **It is normal for `daemonset/racer` not to exist yet**: it is deployed only after the first ClusterCache is created. The official images are `ghcr.io/azure/{unbounded-operator,racer,racer-object}:v0.27.0`. The [release BOM](https://github.com/Azure/unbounded/releases/download/v0.27.0/unbounded-release-bom-v0.27.0.json) digests have been checked against anonymously accessible GHCR manifests, and the CLI package has been checked against the official checksums (this does not mean cosign signature verification was performed). Private Racer source code is not required. The administration machine/cluster must be able to access GitHub/GHCR; in restricted networks, an administrator can mirror the same-version images to an accessible registry and use the CLI's `--image-registry`.
 
-### 2.3 GPU 节点 host：确认目标 NVMe
+### 2.3 GPU node host: Verify the target NVMe devices
 
-先核对目标 GPU 节点的实际设备，不要复制其他节点的磁盘序列号；**Racer raw-device 会覆盖磁盘内容，须先由所有者确认匹配的每块盘均专供可丢弃缓存并批准使用**。不得使用 OS/ephemeral OS、kubelet、containerd、模型或 PV 已占用的盘，也不得与 local CSI 等组件共用同一块裸盘。
+First verify the actual devices on the target GPU node; do not copy disk serial numbers from another node. **Racer raw-device storage overwrites disk contents. The owner must first confirm that every matching disk is dedicated to disposable cache data and approve its use**. Do not use disks occupied by the OS/ephemeral OS, kubelet, containerd, models, or PVs, and do not share the same raw disk with components such as local CSI.
 
-在该 GPU 节点的 **host shell** 只读检查：
+Perform these read-only checks in the **host shell** on that GPU node:
 
 ```bash
 ls -l /dev/disk/by-id/nvme-Microsoft_NVMe_Direct_Disk_*
 DEVICE=/dev/disk/by-id/YOUR_VERIFIED_NVME_DISK_ID
-readlink -f "$DEVICE" # 核对实际设备，不假定一定是 /dev/nvme0n1
+readlink -f "$DEVICE" # Verify the actual device; do not assume it is /dev/nvme0n1
 lsblk -o NAME,TYPE,SIZE,FSTYPE,MOUNTPOINTS "$DEVICE"
 ls -l "/sys/class/block/$(basename "$(readlink -f "$DEVICE")")/holders"
 swapon --show
 ```
 
-无挂载不等于可安全覆盖，仍需确认无分区、文件系统签名、holders、swap、进程占用或其他用途。v0.27.0 还要求设备首尾各 1 MiB 全零；不满足时停止并另行申请清理批准，本节不执行擦盘。对于同一设备的 `<serial>` 与 `<serial>_1` 别名，只选择前者；逐块核对下方正则匹配的所有设备。
+An unmounted disk is not necessarily safe to overwrite. Confirm that there are no partitions, filesystem signatures, holders, swap, processes using the device, or other uses. v0.27.0 also requires the first and last 1 MiB of each device to be all zeroes. If this condition is not met, stop and obtain separate approval for cleanup; this section does not wipe disks. For the `<serial>` and `<serial>_1` aliases of the same device, select only the former. Verify every device matched by the regular expression below individually.
 
-### 2.4 管理机：设置型号限定的正则并限制调度
+### 2.4 Administration machine: Set a model-specific regular expression and restrict scheduling
 
-**仅在完成上述确认后**，在管理机设置保留型号前缀、允许序列号变化的表达式。先审阅已有 annotation/label，再使用 `--overwrite` 更新：
+**Only after completing the verification above**, set an expression on the administration machine that retains the disk model prefix while allowing the serial number to vary. Review existing annotations/labels before updating them with `--overwrite`:
 
 ```bash
 GPU_NODE=YOUR_VERIFIED_GPU_NODE
@@ -133,21 +133,21 @@ kubectl annotate node "$GPU_NODE" \
 kubectl label node "$GPU_NODE" kaito.sh/racer-nvme=true --overwrite
 ```
 
-正则匹配 `/host/dev/disk/by-id` 的 basename，不带路径。`[0-9a-fA-F]+` 匹配十六进制序列号，避免节点更换后仍绑定旧磁盘 ID；不匹配 `_1` 重复别名、`-part1` 分区或其他磁盘型号。**这会选择所有匹配的 NVMe 磁盘，不保证只选择一块**。如果只有部分磁盘获准使用，应继续使用经核验的精确 ID 白名单，不要使用此宽泛表达式；勿改成 `nvme-.*`。
+The regular expression matches basenames under `/host/dev/disk/by-id`, without the path. `[0-9a-fA-F]+` matches hexadecimal serial numbers so that a replacement node is not tied to an old disk ID; it does not match duplicate `_1` aliases, `-part1` partitions, or other disk models. **This selects all matching NVMe disks, not necessarily just one**. If only some disks are approved for use, keep using a verified allowlist of exact IDs instead of this broader expression. Do not change it to `nvme-.*`.
 
-节点删除重建后仍需重新执行磁盘审核及 annotation/label 配置；正则不会自动给新节点添加这些元数据。首次安装时应在创建 cache 前完成。**v0.27.0 设备选择仅在 dataplane 启动时读取**：已有 Racer Pod 不会因 annotation 更新立即切换磁盘；在磁盘使用已获批准、备份节点原配置并安排可接受的缓存服务中断后，重建目标节点的 Racer Pod，再按 2.7 节验收。不要通过删除 slab、checkpoint、identity 或格式化磁盘强制切换。
+After a node is deleted and recreated, repeat the disk review and annotation/label configuration; the regular expression does not automatically add this metadata to new nodes. For a first installation, complete this before creating the cache. **v0.27.0 reads device selection only at dataplane startup**: an existing Racer Pod does not immediately switch disks when its annotation changes. After disk use has been approved, the original node configuration has been backed up, and an acceptable cache-service interruption has been scheduled, recreate the Racer Pod on the target node and validate it using section 2.7. Do not force a switch by deleting slabs, checkpoints, or identity data, or by formatting disks.
 
-诊断 `block device discovery failed; using slab files: InvalidConfiguration` 时，将节点 annotation、Racer `/debug/hardware` 的 `racer.block_device_selector`、`racer.claimed_disks` 与实际 by-id 名称逐项对照。旧序列号匹配不到新磁盘就会导致块设备选择失败；仅安装 local CSI 不能证明存在磁盘冲突。annotation 已更新但运行时仍显示旧 selector，说明尚未在该进程生效；Ready 或配置写入成功不能替代磁盘认领及对象读取验收。
+When diagnosing `block device discovery failed; using slab files: InvalidConfiguration`, compare the node annotation, `racer.block_device_selector` and `racer.claimed_disks` from Racer's `/debug/hardware`, and the actual by-id names individually. An old serial number that does not match a new disk causes block-device selection to fail; the mere presence of local CSI does not prove a disk conflict. If the annotation has been updated but the runtime still shows the old selector, the change has not taken effect in that process. Ready status or a successful configuration write cannot replace validation of disk claims and object reads.
 
-**调度限制仍须保留**：磁盘正则不限制 Pod 调度，其他节点没有匹配设备时可能回退到文件缓存。安装后按后文 slab 指标确认实际使用了 NVMe。
+**Keep the scheduling restrictions**: the disk regular expression does not restrict Pod scheduling, and other nodes without matching devices may fall back to file caching. After installation, use the slab metrics described below to confirm that NVMe is actually being used.
 
-用 operator 支持的 overrides 限制调度，不直接编辑其 DaemonSet。先检查目标节点的实际 taint：
+Restrict scheduling through operator-supported overrides rather than editing its DaemonSet directly. First inspect the actual taints on the target node:
 
 ```bash
 kubectl get node "$GPU_NODE" -o jsonpath='{.spec.taints}{"\n"}'
 ```
 
-下面只允许 opt-in 节点，并容忍 `nvidia.com/gpu:NoSchedule` 和本 PoC A100 节点使用的 `sku=gpu:NoSchedule`。两个 key 不同，不能互相匹配；若遗漏 `sku=gpu`，DaemonSet 可能显示 `DESIRED=0`，而不是创建 Pending Pod。按实际 taint 调整，不泛化为容忍全部 taint：
+The configuration below allows only opt-in nodes and tolerates `nvidia.com/gpu:NoSchedule` and the `sku=gpu:NoSchedule` taint used by this PoC's A100 node. These are different keys and do not match each other. If `sku=gpu` is omitted, the DaemonSet may show `DESIRED=0` instead of creating a Pending Pod. Adjust the configuration to the actual taints; do not broaden it to tolerate all taints:
 
 ```bash
 cat > /tmp/racer-placement.yaml <<'EOF'
@@ -175,7 +175,7 @@ kubectl -n unbounded-system get configmap unbounded-component-overrides \
   --ignore-not-found -o yaml
 ```
 
-若 ConfigMap 已存在，**先审阅所有 data key**：有 Racer override 或 `kaito-racer.yaml` 就停止，不覆盖；只有其他组件配置才继续。以下仅在明确 NotFound 时创建；已有 ConfigMap 则合并新 key，保留其他组件配置。任何查询、创建或 patch 失败均停止：
+If the ConfigMap already exists, **review all data keys first**. Stop without overwriting it if it contains a Racer override or `kaito-racer.yaml`; continue only if it contains configuration for other components. The commands below create it only after an explicit NotFound result. For an existing ConfigMap, they merge the new key while preserving other component configuration. Stop on any query, create, or patch failure:
 
 ```bash
 OVERRIDES_CM=$(kubectl -n unbounded-system get configmap unbounded-component-overrides \
@@ -193,13 +193,13 @@ PY
 fi
 ```
 
-### 2.5 管理机：沿用 Model Streaming 的 identity，为 Azure origin 新增绑定
+### 2.5 Administration machine: Reuse the Model Streaming identity and add a binding for the Azure origin
 
-本 PoC 可以复用 [KAITO Model Streaming 官方指南](https://kaito-project.github.io/kaito/docs/model-mirror-streaming/) 中的 kubelet user-assigned managed identity，并沿用同名的 `KUBELET_*`、`OIDC_ISSUER` 变量，无需再创建独立的 origin identity。
+This PoC can reuse the kubelet user-assigned managed identity from the [official KAITO Model Streaming guide](https://kaito-project.github.io/kaito/docs/model-mirror-streaming/), along with the same `KUBELET_*` and `OIDC_ISSUER` variables, without creating a separate origin identity.
 
-**复用 identity 不等于复用 ServiceAccount/FIC。** 保留第一步 streaming ServiceAccount 的原有 FIC；在同一个 identity 上，为 Racer 的 `system:serviceaccount:unbounded-system:racer` **新增另一条 FIC**，不能替换原绑定。第五步示例显式使用 `default/model-reader` 读取应用 metadata/config/listing，因此还必须按 5.1 为它检查或新增独立 FIC。即使第一步已有 `system:serviceaccount:default:kaito-model-streamer`，也不能供 `default/model-reader` 使用；namespace 和 ServiceAccount 名称都必须精确匹配。
+**Reusing an identity does not mean reusing a ServiceAccount/FIC.** Preserve the original FIC for the streaming ServiceAccount from step 1. On the same identity, **add another FIC** for Racer's `system:serviceaccount:unbounded-system:racer`; do not replace the original binding. The example in step 5 explicitly uses `default/model-reader` for application metadata/config/listing, so you must also check or add a separate FIC for it as described in section 5.1. Even if `system:serviceaccount:default:kaito-model-streamer` already exists from step 1, it cannot be used by `default/model-reader`; both the namespace and ServiceAccount name must match exactly.
 
-如果仍在执行官方指南的 shell 中，可以沿用其 identity 变量。为方便重新打开 shell 后执行，下面从 2.1 的 AKS 参数恢复官方指南同名变量；必须使用第一步 Model Streaming 所在的同一个集群：
+If you are still in the shell used for the official guide, you can reuse its identity variables. To support running this in a newly opened shell, the following commands restore the same variable names as the official guide from the AKS parameters in section 2.1. You must use the same cluster as Model Streaming in step 1:
 
 ```bash
 : "${AKS_SUBSCRIPTION_ID:?}" "${AKS_RESOURCE_GROUP:?}" "${AKS_NAME:?}"
@@ -224,8 +224,8 @@ OIDC_ISSUER=$(az aks show --subscription "$SUBSCRIPTION" \
   --query oidcIssuerProfile.issuerUrl -o tsv)
 : "${KUBELET_IDENTITY_NAME:?}" "${KUBELET_IDENTITY_RG:?}" "${OIDC_ISSUER:?}"
 
-# 从 identity resource ID 获取实际订阅，不假定 identity 一定位于 AKS 订阅。
-# 使用区别于 streaming 原 FIC 的名称；若同名 FIC 已存在，先核对其内容。
+# Get the actual subscription from the identity resource ID; do not assume it is in the AKS subscription.
+# Use a different name from the original streaming FIC; if a FIC with this name exists, verify its contents first.
 az identity federated-credential create \
   --subscription "$(echo "$KUBELET_RESOURCE_ID" | cut -d/ -f3)" \
   --resource-group "$KUBELET_IDENTITY_RG" \
@@ -236,9 +236,9 @@ az identity federated-credential create \
   --audiences "api://AzureADTokenExchange"
 ```
 
-**检查已有 Blob 权限是否覆盖实际 origin。** 官方指南在 AKS `MC_` 资源组作用域授予 `Storage Blob Data Reader`；如果第一步使用的 storage account 位于该资源组中，可以继承已有权限，不必重复授权。如果 storage account 位于其他资源组/订阅，则不能假定已覆盖。
+**Check whether existing Blob permissions cover the actual origin.** The official guide grants `Storage Blob Data Reader` at the AKS `MC_` resource-group scope. If the storage account used in step 1 is in that resource group, it can inherit the existing permissions without a duplicate grant. If the storage account is in another resource group/subscription, do not assume it is covered.
 
-先填写**第一步已有 storage account** 的实际订阅/资源组并检查权限，不要新建空容器：
+First fill in the actual subscription/resource group of the **existing storage account from step 1** and check permissions; do not create a new empty container:
 
 ```bash
 export STORAGE_SUBSCRIPTION_ID=YOUR_EXISTING_STORAGE_SUBSCRIPTION_ID
@@ -258,7 +258,7 @@ az role assignment list \
   -o table
 ```
 
-仅在确认没有覆盖目标容器的 Blob 读取权限时，由有角色分配权限的管理员补充：
+Only after confirming that no Blob read permission covers the target container should an administrator with role-assignment permissions add it:
 
 ```bash
 az role assignment create --subscription "$STORAGE_SUBSCRIPTION_ID" \
@@ -266,13 +266,13 @@ az role assignment create --subscription "$STORAGE_SUBSCRIPTION_ID" \
   --role 'Storage Blob Data Reader' --scope "$STORAGE_CONTAINER_RESOURCE_ID"
 ```
 
-身份与 AKS OIDC 的 Entra tenant 必须匹配本环境；不要把不同 tenant 的 identity 当作默认可用。origin 使用 operator 为 `unbounded-system/racer` ServiceAccount 投射的 token；不向 provider/sidecar 放 Azure token，此路径不支持 SAS/shared key。FIC/RBAC 传播需要时间，最终需验证实际 origin 读取；角色存在也不代表网络访问一定可达。
+The Entra tenants of the identity and AKS OIDC must match this environment; do not assume that an identity from another tenant will work. The origin uses the token projected by the operator for the `unbounded-system/racer` ServiceAccount. Do not place Azure tokens in the provider/sidecar; this path does not support SAS/shared keys. FIC/RBAC propagation takes time, and actual origin reads must ultimately be validated. The presence of a role assignment does not guarantee network reachability.
 
-> **权限边界：**FIC 只决定哪个 ServiceAccount 可以使用 identity，不会隔离该 identity 已有的 Azure 权限。复用 kubelet identity 会使 Racer 能够使用该 identity 的其他已授予权限；新增容器级 Reader 不会缩小这些权限。受控 PoC 可以复用，生产环境若要求最小权限和独立审计，仍建议使用仅有目标容器读取权限的专用 identity。
+> **Permission boundary:** A FIC determines only which ServiceAccount can use an identity; it does not isolate that identity's existing Azure permissions. Reusing the kubelet identity allows Racer to use the other permissions already granted to it; adding a container-scoped Reader role does not narrow those permissions. Reuse is acceptable for a controlled PoC. For production environments requiring least privilege and independent auditing, a dedicated identity with read access only to the target container is still recommended.
 
-### 2.6 管理机：最后创建 ClusterCache
+### 2.6 Administration machine: Create the ClusterCache last
 
-确认节点、磁盘、placement 和 identity 均已就绪，再创建（不是覆盖）第一步模型容器对应的 cache：
+After confirming that the nodes, disks, placement, and identity are ready, create (do not overwrite) the cache for the model container from step 1:
 
 ```bash
 kubectl create -f - <<EOF
@@ -291,9 +291,9 @@ EOF
 kubectl -n unbounded-system get daemonset racer
 ```
 
-ClusterCache 是 cluster-scoped，无需 workload namespace。operator 此时才部署 `daemonset/racer`，其中 `dataplane` 容器包含 Azure origin 和选举的 control seats。若最后一条返回 NotFound，稍等后重查；其他错误立即排查，出现 DaemonSet 后再做下一节检查。容器 URL 不可改，换源要新建 cache；不要添加 v0.27.0 没有的 `rawNVMe` 字段。
+ClusterCache is cluster-scoped and does not need a workload namespace. Only now does the operator deploy `daemonset/racer`, whose `dataplane` container includes the Azure origin and elected control seats. If the last command returns NotFound, wait briefly and query again. Investigate other errors immediately, and proceed to the checks in the next section only after the DaemonSet appears. The container URL cannot be changed; create a new cache to change the origin. Do not add a `rawNVMe` field, which does not exist in v0.27.0.
 
-### 2.7 管理机：确认每台目标节点真正使用 NVMe
+### 2.7 Administration machine: Confirm that every target node actually uses NVMe
 
 ```bash
 kubectl -n unbounded-system rollout status daemonset/racer --timeout=5m
@@ -302,22 +302,22 @@ kubectl get nodes -l kaito.sh/racer-nvme=true
 kubectl -n unbounded-system get daemonset racer -o yaml
 kubectl -n unbounded-system get pods -o wide
 kubectl -n unbounded-system get leases -l racer.unbounded-cloud.io/control=true
-# 对每台目标 GPU 节点，填写该节点实际的 Racer Pod 名并逐个检查：
+# For each target GPU node, enter its actual Racer Pod name and check it individually:
 RACER_POD=YOUR_RACER_POD_ON_THIS_GPU_NODE
 kubectl -n unbounded-system logs "$RACER_POD" -c dataplane
 ```
 
-前两项通过后再继续部署 KAITO Racer Workspace；实际读取在第三至五步完成后验收：
+Proceed with deploying the KAITO Racer Workspace only after the first two checks below pass. Validate actual reads after completing steps 3 through 5:
 
-- overrides 无错误，实际 DaemonSet selector/taint 容忍符合计划；**每台 opt-in GPU 节点恰有一个 Ready Racer Pod**，非目标节点没有 Racer Pod。不能只看 DaemonSet 汇总就绪数。
-- 每个 Pod 的启动日志确认选中该节点的预期设备；排查设备拒绝、容量不足和文件 slab 回退。无匹配/设备不可用时会回退，**Ready 不等于 NVMe 成功**；没有设备使用证据就停止，不能把文件缓存测试当作 NVMe 测试。`/var/lib/racer/slabs` 仍保存 checkpoint，其目录存在不代表回退；保留 identity/checkpoint 目录。
-- 日志无 origin 鉴权错误，但这不等于读权限已验收。完成第三至五步后，必须用第一步已有模型执行实际冷/热读取，检查 origin 读取成功及缓存命中；FIC/RBAC 传播期间的 403/503 要诊断，不用透明 Azure 回退掩盖失败。所有推理 rank 必须落在实际有 Racer socket 的目标节点。
+- Overrides have no errors, and the actual DaemonSet selector/taint tolerations match the plan. **Each opt-in GPU node has exactly one Ready Racer Pod**, and non-target nodes have no Racer Pods. Do not rely solely on the DaemonSet's aggregate Ready count.
+- Each Pod's startup logs confirm selection of the expected devices on its node. Investigate rejected devices, insufficient capacity, and fallback to file slabs. Fallback occurs when no device matches or a device is unavailable; **Ready does not mean NVMe validation succeeded**. Stop if there is no evidence of device use; do not present file-cache testing as NVMe testing. `/var/lib/racer/slabs` still stores checkpoints, so the directory's presence does not indicate fallback. Preserve the identity/checkpoint directories.
+- Logs show no origin authentication/authorization errors, but this alone does not validate read permissions. After completing steps 3 through 5, perform actual cold/warm reads using the existing model from step 1 and verify successful origin reads and cache hits. Diagnose 403/503 responses during FIC/RBAC propagation; do not hide failures with transparent Azure fallback. All inference ranks must run on target nodes that actually have a Racer socket.
 
-以上是首次安装流程。已观察到一次测试集群的 Racer DaemonSet/Pod Ready；这不代表完成了 NVMe、模型读取或性能验收，仍须执行第五步。
+The above is the first-install procedure. The Racer DaemonSet/Pod has been observed as Ready once in a test cluster; this does not mean NVMe, model-read, or performance acceptance testing is complete. Step 5 is still required.
 
-## 第三步：构建并推送 KAITO 控制器和 runtime
+## Step 3: Build and push the KAITO controller and runtime
 
-**不需要新建专用 base 镜像。** 复用已有、可拉取的兼容 KAITO vLLM runtime（保留 Ray/vLLM 环境，包含 `runai-model-streamer` 和 `runai-model-streamer-azure` **均为 0.16.0**）。下例使用已在 MCR 发布的 `0.7.1`，与 Racer Dockerfile 的默认基础镜像一致；这里只构建控制器和加入 provider 的派生 runtime，不修改本分支其他 preset 的基础镜像配置。Dockerfile 会执行 runtime/ABI 检查；构建通过后仍需验证镜像中的健康检查脚本及集群中的完整推理。
+**A new dedicated base image is not required.** Reuse an existing, pullable, compatible KAITO vLLM runtime that preserves the Ray/vLLM environment and includes `runai-model-streamer` and `runai-model-streamer-azure`, **both at 0.16.0**. The example below uses `0.7.1`, already published in MCR, matching the default base image in the Racer Dockerfile. It builds only the controller and a derived runtime containing the provider; it does not change the base-image configuration of other presets in this branch. The Dockerfile runs runtime/ABI checks. After a successful build, you must still validate the health-check scripts in the image and complete inference in the cluster.
 
 ```bash
 set -e # Stop on build/check failure; do not push an unchecked image.
@@ -344,9 +344,9 @@ docker push "$REGISTRY/workspace:$VERSION"
 docker push "$RACER_STREAMING_IMAGE"
 ```
 
-`type=docker` / `--load` 只加载本机镜像，不推送；隔离 builder 需要能从仓库读取已有 runtime。`KAITO_BASE_IMAGE` 是此 Dockerfile 实际使用的构建参数，不是要求另建镜像。Racer 自身镜像不由这些 KAITO 构建命令生成。
+`type=docker` / `--load` loads images locally only; it does not push them. An isolated builder must be able to pull the existing runtime from the registry. `KAITO_BASE_IMAGE` is the build argument actually used by this Dockerfile, not a requirement to build another image. These KAITO build commands do not produce Racer's own images.
 
-也可以用以下 make 命令替代上面的 `docker buildx build`；基础镜像 registry 与输出镜像可以分别指定：
+Alternatively, use the following make command instead of `docker buildx build` above. The base-image registry and output image can be specified separately:
 
 ```bash
 make docker-build-racer-streaming \
@@ -357,17 +357,17 @@ make docker-build-racer-streaming \
   OUTPUT_TYPE=type=docker
 ```
 
-使用 make 构建后，同样执行上面的 runtime/脚本检查，再推送镜像。文件存在只是基础检查，不等于 `--health-check` 在实际 Pod 环境下成功；最终还需验证探针和持续运行情况。`lmcache-mp-server` sidecar 中存在脚本，不能替代推理容器中存在同名脚本，因为 exec probe 在所属容器内执行。
+After building with make, run the same runtime/script checks above before pushing the image. File existence is only a basic check; it does not mean `--health-check` succeeds in the actual Pod environment. You must ultimately validate the probes and continued operation. A script in the `lmcache-mp-server` sidecar does not substitute for the same script in the inference container, because an exec probe runs inside its own container.
 
-**不要把 `ARG KAITO_BASE_IMAGE=...` 写进 make 命令行。** `ARG` 是 Dockerfile 指令，放在 make 命令行会被当作额外构建目标；make 目标按 `REGISTRY/KAITO_BASE_IMG_NAME:KAITO_BASE_IMG_TAG` 生成 `--build-arg`。Dockerfile 已为 `KAITO_BASE_IMAGE` 设置合法默认值，消除 `InvalidDefaultArgInFrom` 检查警告；命令行传入的 build argument 仍会覆盖默认值。默认值不会修复显式传入的不存在镜像。更新部署时使用新 tag 或 digest，避免节点复用旧镜像缓存。
+**Do not put `ARG KAITO_BASE_IMAGE=...` on the make command line.** `ARG` is a Dockerfile instruction; on a make command line it is treated as an additional build target. The make target generates `--build-arg` from `REGISTRY/KAITO_BASE_IMG_NAME:KAITO_BASE_IMG_TAG`. The Dockerfile provides a valid default for `KAITO_BASE_IMAGE` to eliminate the `InvalidDefaultArgInFrom` check warning; a build argument supplied on the command line still overrides that default. The default does not fix an explicitly supplied image that does not exist. Use a new tag or digest when updating a deployment to prevent nodes from reusing an old cached image.
 
-## 第四步：配置现有 KAITO 控制器
+## Step 4: Configure the existing KAITO controller
 
-本 PoC 直接使用 `kubectl edit deployment` 修改**现有** workspace 控制器的镜像和启动参数，不需要 Helm values 文件，也不新装第二份控制器。前提是普通 ModelMirror/streaming 所需的 CRD、RBAC、StorageClass 和 Workload Identity 已按 streaming guide 配置完成；编辑 Deployment 不会创建这些依赖，也不会安装 Racer 或创建 ClusterCache。
+This PoC uses `kubectl edit deployment` to modify the image and startup arguments of the **existing** workspace controller directly. It does not require a Helm values file or install a second controller. The prerequisite is that the CRDs, RBAC, StorageClass, and Workload Identity required for ordinary ModelMirror/streaming have already been configured according to the streaming guide. Editing the Deployment does not create these dependencies, install Racer, or create a ClusterCache.
 
-**先确认控制器的管理方式。** Helm 安装的 Deployment 可以临时手改，但后续 Helm upgrade/rollback 可能覆盖修改；由 AKS 托管 add-on、Operator 或 GitOps 管理时，修改还可能被自动恢复，应先通过其受支持的管理入口更新，不要与自动协调器反复争用。以下操作仅适用于允许手动维护的现有 Deployment。
+**First determine how the controller is managed.** A Helm-installed Deployment can be edited manually as a temporary measure, but a later Helm upgrade/rollback may overwrite the changes. If an AKS managed add-on, Operator, or GitOps system manages it, changes may also be reverted automatically. Update it through the supported management interface instead of repeatedly fighting the reconciler. The following procedure applies only to an existing Deployment that permits manual maintenance.
 
-### 4.1 定位并备份现有 Deployment
+### 4.1 Locate and back up the existing Deployment
 
 ```bash
 kubectl get deployment -A
@@ -390,14 +390,14 @@ printf 'Controller image: %s\nRuntime image: %s\n' \
 kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
 ```
 
-`KAITO_CONTROLLER_NAMESPACE` 保持原安装值，不是要求移动控制器；`KAITO_CONTROLLER_CONTAINER` 必须是上面确认的 workspace 控制器容器，不是同 Pod 中的其它 sidecar。例如，现有控制器是 `kaito-workspace/workspace` 时，控制器 namespace 仍为 `kaito-workspace`，Deployment 名仍为 `workspace`；只有下面 binding 中用于匹配模型 Workspace 的 `namespace` 使用 `default`。
+Keep `KAITO_CONTROLLER_NAMESPACE` at its original installation value; this is not a request to move the controller. `KAITO_CONTROLLER_CONTAINER` must be the workspace controller container identified above, not another sidecar in the same Pod. For example, if the existing controller is `kaito-workspace/workspace`, its namespace remains `kaito-workspace` and the Deployment name remains `workspace`. Only the `namespace` used to match the model Workspace in the binding below is set to `default`.
 
-### 4.2 修改控制器容器的 image 和 args
+### 4.2 Modify the controller container's image and args
 
-在编辑器中找到 `spec.template.spec.containers` 下的**控制器容器**，完成以下三项修改。下面都是字段/列表项示例，**不是完整 Deployment，不能直接 `kubectl apply`，也不要用它们覆盖完整 args 数组**。
+In the editor, locate the **controller container** under `spec.template.spec.containers` and make the following three changes. These are examples of fields/list items, **not a complete Deployment. Do not apply them directly with `kubectl apply` or use them to replace the entire args array**.
 
-1. **修改 `image`**：填第三步打印的实际控制器镜像，例如 `YOUR_REGISTRY/workspace:0.13.0-racer`。必须使用包含本分支实现的镜像；仅给旧控制器添加 `--racer-cache-bindings` 可能导致 unknown flag、无法启动。不要在编辑器中填写字面量 `$REGISTRY` 或 `$VERSION`。
-2. **修改已有的 `--feature-gates=...` 参数**：保留所有其它 gate 的值，把 `ModelMirror`、`ModelStreaming` 改为 `true`；缺少时追加到同一条参数中，不要新增重复的 `--feature-gates`。例如，**仅当原参数只有以下三个 gate 时**：
+1. **Change `image`**: enter the actual controller image printed in step 3, for example `YOUR_REGISTRY/workspace:0.13.0-racer`. The image must contain this branch's implementation; merely adding `--racer-cache-bindings` to an old controller may cause an unknown-flag error and prevent startup. Do not enter literal `$REGISTRY` or `$VERSION` values in the editor.
+2. **Modify the existing `--feature-gates=...` argument**: preserve all other gate values and set `ModelMirror` and `ModelStreaming` to `true`. If absent, append them to the same argument; do not add a duplicate `--feature-gates` argument. For example, **only if the original argument contains exactly these three gates**:
 
    ```yaml
    # Before
@@ -406,26 +406,26 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" edit deployment "$KAITO_DEPLOYMENT"
    - --feature-gates=disableNodeAutoProvisioning=true,ModelMirror=true,ModelStreaming=true
    ```
 
-3. **添加或修改 `--racer-cache-bindings`**：下面整个单引号字符串是 `args` 中的**一项**。若已有该参数，保留其它 binding，将本 binding 合并到同一个 JSON 数组，不要增加第二条同名参数。
+3. **Add or modify `--racer-cache-bindings`**: the entire single-quoted string below is **one item** in `args`. If the argument already exists, preserve the other bindings and merge this binding into the same JSON array; do not add a second argument with the same name.
 
    ```yaml
    - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer2","immutable":true}]'
    ```
 
-   保存前替换所有占位符：
-   - `namespace` 是**模型 Workspace 的 namespace**，此例为 `default`，不是控制器或 Racer 所在的 namespace。
-   - `account` / `container` 使用第一步从 Ready ModelMirror 解析出的真实存储位置，`cacheName` 使用第二步已创建的 ClusterCache 名称。控制器按 Workspace namespace 和实际 account/container 匹配；启用 Racer 却无匹配项会报错。
-   - `objectImage` 是公开的 Racer v0.27.0 sidecar 镜像，保持与 Racer server 相同版本，不是 KAITO 控制器镜像。
-   - `runtimeImage` 填第三步打印的 `$RACER_STREAMING_IMAGE` **实际值**，即含 Racer provider 的推理镜像；也可使用该镜像对应的不可变 digest。不要填控制器镜像或普通未加入 provider 的 base 镜像，不使用 `latest`。
-   - `immutable: true` 是管理员承诺不覆盖已存在的模型 blob key，不会自动启用 Azure Blob 不可变策略。本 provider ABI 不携带 ETag；更新模型应使用新容器或 revision 前缀，避免命中旧缓存。
+   Replace all placeholders before saving:
+   - `namespace` is the **model Workspace's namespace**, `default` in this example, not the controller or Racer namespace.
+   - For `account` / `container`, use the actual storage location resolved from the Ready ModelMirror in step 1. For `cacheName`, use the ClusterCache name created in step 2. The controller matches the Workspace namespace and actual account/container; enabling Racer without a matching entry causes an error.
+   - `objectImage` is the public Racer v0.27.0 sidecar image. Keep it at the same version as the Racer server; it is not the KAITO controller image.
+   - For `runtimeImage`, enter the **actual value** of `$RACER_STREAMING_IMAGE` printed in step 3: the inference image containing the Racer provider. You can also use its immutable image digest. Do not use the controller image, an ordinary base image without the provider, or `latest`.
+   - `immutable: true` is the administrator's commitment not to overwrite existing model blob keys; it does not automatically enable an Azure Blob immutability policy. This provider ABI does not carry an ETag. Use a new container or revision prefix when updating a model to avoid stale cache hits.
 
-**已有安装从 `kaito-workspace` 迁移模型 Workspace 到 `default` 时**：如果控制器镜像、feature gates 和其它 binding 字段已经正确，只修改对应 JSON 对象的 `"namespace":"kaito-workspace"` 为 `"namespace":"default"`，不要重复添加该参数，也不要改控制器 Deployment 的 `metadata.namespace`。先重新按第一步解析 `default` 中 Ready ModelMirror 的实际 account/container；只有确认仍指向相同存储位置时才能保留原值。其它 Workspace 使用的 binding 保持不变。修改示例 YAML 并不会自动更新已运行控制器的参数。
+**When migrating a model Workspace from `kaito-workspace` to `default` in an existing installation**: if the controller image, feature gates, and other binding fields are already correct, change only `"namespace":"kaito-workspace"` to `"namespace":"default"` in the corresponding JSON object. Do not duplicate the argument or change the controller Deployment's `metadata.namespace`. First repeat step 1 to resolve the actual account/container of the Ready ModelMirror in `default`; keep the original values only after confirming that they still point to the same storage location. Leave bindings used by other Workspaces unchanged. Editing the example YAML does not automatically update the running controller's arguments.
 
-**保留全部其它配置**，尤其是已有的 `--default-model-mirror-storage-class`、`--default-streaming-service-account`、其它启动参数、ServiceAccount、Workload Identity 标签/环境变量、镜像拉取配置和调度约束。开启 feature gates 并不让所有 Workspace 自动使用 Racer，具体 Workspace 仍需第五步的 `kaito.sh/model-cache: racer` annotation。
+**Preserve all other configuration**, especially the existing `--default-model-mirror-storage-class`, `--default-streaming-service-account`, other startup arguments, ServiceAccount, Workload Identity labels/environment variables, image-pull configuration, and scheduling constraints. Enabling the feature gates does not make all Workspaces use Racer automatically; each Workspace still needs the `kaito.sh/model-cache: racer` annotation from step 5.
 
-### 4.3 检查控制器更新
+### 4.3 Verify the controller update
 
-保存退出后，`image` / `args` 的 Pod template 变更会自动触发滚动更新，不需要额外 `rollout restart`。
+After saving and exiting, changes to `image` / `args` in the Pod template automatically trigger a rolling update; an additional `rollout restart` is not needed.
 
 ```bash
 kubectl -n "$KAITO_CONTROLLER_NAMESPACE" \
@@ -436,9 +436,9 @@ kubectl -n "$KAITO_CONTROLLER_NAMESPACE" logs deployment/"$KAITO_DEPLOYMENT" \
   -c "$KAITO_CONTROLLER_CONTAINER" --tail=100
 ```
 
-确认新镜像/参数已生效，且没有 unknown flag、binding 校验失败或镜像拉取失败。失败时停止第五步，检查新 Pod 的 events/logs，并根据备份审阅恢复本次修改的字段。控制器 rollout 成功不等于模型已经通过 Racer 加载，仍需完成第五步的真实推理和性能验证。
+Confirm that the new image/arguments have taken effect and that there are no unknown-flag errors, binding validation failures, or image-pull failures. On failure, do not proceed to step 5. Inspect the new Pod's events/logs and review restoring the fields changed in this update from the backup. A successful controller rollout does not mean the model has loaded through Racer; the real inference and performance validation in step 5 is still required.
 
-若已有 `default/racer-model` 停在 Pending，报错 `no administrator Racer binding for workspace namespace and resolved Azure account/container`，检查的是 **Workspace namespace + 实际 Azure account/container 三者是否同时匹配**，不是控制器所在 namespace。更新参数并完成 rollout 后，现有 Workspace 会重新协调，无需为了修复 binding 删除重建：
+If an existing `default/racer-model` is stuck in Pending with `no administrator Racer binding for workspace namespace and resolved Azure account/container`, check whether **all three values match: Workspace namespace + actual Azure account + actual Azure container**. This is not the controller namespace. After updating the arguments and completing the rollout, the existing Workspace is reconciled again; there is no need to delete and recreate it to fix the binding:
 
 ```bash
 kubectl -n default get workspace racer-model \
@@ -446,31 +446,31 @@ kubectl -n default get workspace racer-model \
 kubectl -n default get pods -o wide
 ```
 
-binding 错误消失只代表通过了这一项检查。若新推理 Pod 仍 Pending，继续查看 Pod events，并按第二步核对目标 GPU 节点的 NVMe 准备、`kaito.sh/racer-nvme=true` 标签和 Racer DaemonSet 覆盖情况。自动新建或替换的 GPU 节点未必继承这些准备；不要仅为消除 Pending 就盲目打标签或格式化磁盘。身份联邦仍需单独核对第五步的 `system:serviceaccount:default:model-reader`。
+The disappearance of the binding error means only that this check has passed. If the new inference Pod is still Pending, continue inspecting Pod events and use step 2 to verify the target GPU node's NVMe preparation, `kaito.sh/racer-nvme=true` label, and Racer DaemonSet coverage. Automatically created or replacement GPU nodes may not inherit this preparation. Do not blindly add labels or format disks merely to clear Pending status. Identity federation still requires a separate check for `system:serviceaccount:default:model-reader` in step 5.
 
-## 第五步：用真实模型验证推理和性能
+## Step 5: Validate inference and performance with a real model
 
-**验收目标是模型通过 Racer 加载并完成真实推理，不是只看 Workspace Ready 或一次 Range 请求。** 本流程统一使用 `Qwen/Qwen3-Coder-30B-A3B-Instruct`，复用第一步该模型的 Ready ModelMirror；三组对比必须使用相同模型、不可变权重及推理配置。
+**The acceptance goal is to load the model through Racer and complete real inference, not merely observe Workspace Ready or a single Range request.** This procedure uses `Qwen/Qwen3-Coder-30B-A3B-Instruct` throughout, reusing its Ready ModelMirror from step 1. All three comparison cases must use the same model, immutable weights, and inference configuration.
 
-`A3B` 表示每个 token 约激活 3B 参数，不代表只需加载 3B 权重；未量化的约 30B 参数仅 BF16/FP16 权重就约需 60 GB，另需 KV cache 和 runtime 工作空间。示例保留单张 A100 80 GB 的 `Standard_NC24ads_A100_v4`；部署前核对实际显存、dtype、`max_model_len`、并发和 KV cache 配置，不直接使用模型最大上下文长度假定能装下。确认所构建 runtime 的 vLLM 支持该模型架构，并在三组中保持版本和参数一致。
+`A3B` means approximately 3B parameters are activated per token, not that only 3B weights need to be loaded. For roughly 30B unquantized parameters, BF16/FP16 weights alone require about 60 GB, plus KV cache and runtime workspace. The example retains `Standard_NC24ads_A100_v4` with a single A100 80 GB GPU. Before deployment, verify actual GPU memory, dtype, `max_model_len`, concurrency, and KV cache configuration; do not simply use the model's maximum context length and assume it will fit. Confirm that vLLM in the built runtime supports the model architecture, and keep versions and parameters identical across all three cases.
 
-### 5.1 准备模型、身份和空闲 GPU
+### 5.1 Prepare the model, identity, and an idle GPU
 
-完成第三、四步后，先编辑 [Workspace 示例](../examples/racer-model-streaming-poc.yaml)：填写 `model-reader` 的 client ID，确认 preset/GPU；该 identity 必须有 FIC subject **`system:serviceaccount:default:model-reader`** 和第一步要求的 Blob 读取权限。旧 namespace 对应的 FIC subject 不适用于 `default`，需单独核对并配置正确的 federation。`default` namespace 已存在，无需重新创建，也不要在清理时删除它。示例中的 ServiceAccount 只在首次准备时创建或经审阅后更新，不在每轮测试中覆盖已有身份配置。
+After completing steps 3 and 4, first edit the [Workspace example](../examples/racer-model-streaming-poc.yaml): enter the client ID for `model-reader` and verify the preset/GPU. This identity must have the FIC subject **`system:serviceaccount:default:model-reader`** and the Blob read permissions required in step 1. A FIC subject for the old namespace does not apply to `default`; separately verify and configure the correct federation. The `default` namespace already exists; do not recreate it or delete it during cleanup. Create the example ServiceAccount only during initial preparation, or update it after review; do not overwrite existing identity configuration in every test round.
 
-#### 5.1.1 为实际推理 ServiceAccount 检查并配置 FIC
+#### 5.1.1 Check and configure the FIC for the actual inference ServiceAccount
 
-本示例的 `kaito.sh/streaming-service-account: model-reader` 显式选择 `default/model-reader`；控制器的 `--default-streaming-service-account=kaito-model-streamer` 不会覆盖这个选择。**同一个 kubelet managed identity 可以有多条 FIC，但不同 ServiceAccount 不能共用同一个 subject：**
+This example explicitly selects `default/model-reader` with `kaito.sh/streaming-service-account: model-reader`; the controller's `--default-streaming-service-account=kaito-model-streamer` does not override this selection. **The same kubelet managed identity can have multiple FICs, but different ServiceAccounts cannot share the same subject:**
 
-| ServiceAccount / FIC subject | 用途 |
+| ServiceAccount / FIC subject | Purpose |
 | --- | --- |
-| `system:serviceaccount:default:kaito-model-streamer` | 若原有 Model Streaming 使用该 SA，保留其 FIC |
-| `system:serviceaccount:default:model-reader` | 本 PoC 推理 Pod 的 Azure metadata/config/listing，必须匹配 |
-| `system:serviceaccount:unbounded-system:racer` | Racer Azure origin，第二步配置，不能替代推理 Pod 的 FIC |
+| `system:serviceaccount:default:kaito-model-streamer` | Preserve its FIC if the existing Model Streaming setup uses this SA |
+| `system:serviceaccount:default:model-reader` | Azure metadata/config/listing for this PoC's inference Pod; must match |
+| `system:serviceaccount:unbounded-system:racer` | Racer Azure origin, configured in step 2; cannot replace the inference Pod's FIC |
 
-下面以复用 2.5 的 **kubelet user-assigned managed identity** 为例。它是 Azure managed identity，使用 `az identity federated-credential` 管理绑定，不是去修改 Entra App Registration。必须在已登录正确 tenant、对该 identity 有 FIC 管理权限的管理机执行；只有 kubeconfig 不足以修改 Azure FIC。若选择了独立的推理 identity，应改查并配置那个 identity，不能把 FIC 加到错误的 kubelet identity 上。
+The following example reuses the **kubelet user-assigned managed identity** from section 2.5. This is an Azure managed identity: manage its bindings with `az identity federated-credential`, not by modifying an Entra App Registration. Run these commands on an administration machine signed in to the correct tenant with FIC management permissions for this identity; kubeconfig alone is insufficient to modify Azure FICs. If you selected a dedicated inference identity, inspect and configure that identity instead; do not add the FIC to the wrong kubelet identity.
 
-沿用 2.5 的变量；重新打开 shell 时先重新执行其中的 identity/OIDC 查询，再检查现有 FIC：
+Reuse the variables from section 2.5. In a newly opened shell, first rerun its identity/OIDC queries, then inspect the existing FICs:
 
 ```bash
 : "${KUBELET_RESOURCE_ID:?}" "${KUBELET_CLIENT_ID:?}" \
@@ -487,7 +487,7 @@ az identity federated-credential list \
   -o json
 ```
 
-**先检查输出再决定是否创建**：必须有 subject 为 `system:serviceaccount:default:model-reader`、issuer 与当前集群 `$OIDC_ISSUER` 完全一致（包括末尾 `/`）、audience 为 `api://AzureADTokenExchange` 的条目。已有完全匹配条目时跳过创建，不要求它使用下面的名称。查询失败时停止；只有确认缺少匹配条目，且 `kaito-default-model-reader` 名称未被使用，才执行：
+**Inspect the output before deciding whether to create a FIC**. There must be an entry with subject `system:serviceaccount:default:model-reader`, an issuer exactly matching the current cluster's `$OIDC_ISSUER` (including the trailing `/`), and audience `api://AzureADTokenExchange`. If an exact match already exists, skip creation; it does not need to use the name below. Stop if the query fails. Run the following only after confirming that no matching entry exists and the name `kaito-default-model-reader` is unused:
 
 ```bash
 az identity federated-credential create \
@@ -500,11 +500,11 @@ az identity federated-credential create \
   --audiences api://AzureADTokenExchange
 ```
 
-若同名条目已存在但内容不匹配，停止并审阅其用途，不直接覆盖。保留原有 streaming、Racer 和其它组件的 FIC。将 Workspace 示例中 `model-reader` 的 `azure.workload.identity/client-id` 填为实际 `$KUBELET_CLIENT_ID`；已经存在的 SA 也要核对，不要仅创建 FIC 却保留了另一个 identity 的 client ID。复用身份的权限边界仍见 2.5；新增 FIC 不会缩小 kubelet identity 原有权限，也不需要因此再次授予相同 Blob RBAC。
+If an entry with the same name exists but its contents do not match, stop and review its purpose rather than overwriting it. Preserve the existing FICs for streaming, Racer, and other components. Set `model-reader`'s `azure.workload.identity/client-id` in the Workspace example to the actual `$KUBELET_CLIENT_ID`. Also verify any existing SA; do not create only the FIC while leaving another identity's client ID in place. The permission boundary for identity reuse remains as described in section 2.5. Adding a FIC does not narrow the kubelet identity's existing permissions, nor does it require granting the same Blob RBAC again.
 
-**排查 `AADSTS700213` / CrashLoopBackOff：** 如果主容器日志提示 `No matching federated identity record found for presented assertion subject 'system:serviceaccount:default:model-reader'`，是该身份的联邦匹配失败，不是控制器 Racer binding，也不是已经证明的 Blob RBAC 拒绝。vLLM 启动阶段列举 Blob、读取配置仍走 Azure SDK + Workload Identity；即使 ModelMirror Ready、Racer sidecar 和 DaemonSet Ready，缺少这条 FIC 仍会让推理进程以认证异常退出。
+**Troubleshooting `AADSTS700213` / CrashLoopBackOff:** If the main container logs show `No matching federated identity record found for presented assertion subject 'system:serviceaccount:default:model-reader'`, federation matching for that identity has failed. This is not the controller's Racer binding, nor is it proof of a Blob RBAC denial. Blob listing and configuration reads during vLLM startup still use the Azure SDK + Workload Identity. Even if ModelMirror, the Racer sidecar, and the DaemonSet are Ready, a missing FIC causes the inference process to exit with an authentication exception.
 
-对于已经存在的 `default/racer-model-0`，修正 FIC 并等待传播/容器自动重试后，用下面命令检查；首次部署尚无该 Pod 时跳过。不需要为修复 FIC 删除 Workspace，也不需要修改控制器 binding。先确认认证错误消失，再验证实际 Blob 读取、模型加载和推理 Ready，不能把 FIC 创建成功等同于完整验收。
+For an existing `default/racer-model-0`, fix the FIC, wait for propagation/automatic container retries, then check with the commands below. Skip them if this Pod does not yet exist during the first deployment. Fixing the FIC does not require deleting the Workspace or modifying the controller binding. First confirm that the authentication error is gone, then validate actual Blob reads, model loading, and inference readiness. Successful FIC creation is not equivalent to complete acceptance testing.
 
 ```bash
 kubectl -n default get serviceaccount model-reader \
@@ -515,7 +515,7 @@ kubectl -n default logs racer-model-0 -c racer-model --tail=100
 kubectl -n default get pod racer-model-0
 ```
 
-#### 5.1.2 检查空闲 GPU 并准备测试配置
+#### 5.1.2 Check for an idle GPU and prepare the test configuration
 
 ```bash
 export NS=default
@@ -531,24 +531,24 @@ kubectl -n "$NS" get serviceaccount model-reader
 kubectl get node "$GPU_NODE" --show-labels
 ```
 
-确认目标节点有足够的**未分配** GPU/CPU/内存，且已完成第二步 NVMe 授权、设备验证及 Racer Ready 检查。若唯一 GPU 已被现有模型占用，**停止并取得服务中断许可**，先保存原 Workspace/配置和恢复方案；不要直接删业务 Workspace、改副本数与 controller 对抗，或为测试自动新增付费 GPU 节点。
+Confirm that the target node has sufficient **unallocated** GPU/CPU/memory and that the NVMe approval, device verification, and Racer Ready checks in step 2 are complete. If the only GPU is occupied by an existing model, **stop and obtain permission for a service interruption**. First save the original Workspace/configuration and a recovery plan. Do not directly delete a serving Workspace, fight the controller by changing replica counts, or automatically add a billable GPU node for testing.
 
-下面将测试 Workspace 固定到已核验节点的 hostname 标签，不依赖泛化的 `apps` 标签。节点必须同时有 `kaito.sh/racer-nvme=true`。如果该节点不满足资源需求就停止，不能假设 KAITO 新建节点自带已审核磁盘和缓存。
+The following configuration pins the test Workspace to the verified node's hostname label rather than relying on a generic `apps` label. The node must also have `kaito.sh/racer-nvme=true`. Stop if it does not meet the resource requirements; do not assume that a node newly created by KAITO comes with reviewed disks and a prepared cache.
 
-### 5.2 串行执行直接 Azure、Racer 首次加载和热加载
+### 5.2 Run direct Azure, first Racer load, and warm Racer load sequentially
 
-| CASE | `kaito.sh/model-cache` | 目的 |
+| CASE | `kaito.sh/model-cache` | Purpose |
 | --- | --- | --- |
-| `azure` | `disabled` | 保留 ModelStreaming，直接 Azure 读取作为基线 |
-| `racer-first` | `racer` | 首次通过 Racer 加载；是否真正冷缓存须由指标证明 |
-| `racer-warm` | `racer` | 上一组退出后，用新 Pod 加载相同权重，验证缓存复用 |
+| `azure` | `disabled` | Keep ModelStreaming enabled and use direct Azure reads as the baseline |
+| `racer-first` | `racer` | First load through Racer; metrics must establish whether the cache is truly cold |
+| `racer-warm` | `racer` | After the previous case exits, load the same weights in a new Pod to verify cache reuse |
 
-**每次只创建一组**，完成本节及 5.3–5.5、保存结果后才释放该测试 Workspace 的 GPU，继续下一组。不要修改运行中的 Workspace annotation 来切换路径，旧 StatefulSet 不一定更新所有字段。
+**Create only one case at a time**. Complete this section and sections 5.3–5.5 and save the results before releasing that test Workspace's GPU and proceeding to the next case. Do not switch paths by modifying the annotation of a running Workspace; the existing StatefulSet may not update all fields.
 
-以下生成命令需要管理机已有 Python 3 和 PyYAML。先将示例中的身份准备好；这里只提取 Workspace，不重复 apply Namespace/ServiceAccount：
+The following generation commands require Python 3 and PyYAML on the administration machine. Prepare the identity in the example first. These commands extract only the Workspace and do not reapply the Namespace/ServiceAccount:
 
 ```bash
-export CASE=azure # 下一轮依次改为 racer-first、racer-warm
+export CASE=azure # For subsequent rounds, change to racer-first, then racer-warm
 export WS="racer-bench-$BENCH_ID-$CASE"
 export GPU_HOSTNAME=$(kubectl get node "$GPU_NODE" -o jsonpath='{.metadata.labels.kubernetes\.io/hostname}')
 : "${GPU_HOSTNAME:?}"
@@ -567,13 +567,13 @@ ws['resource']['labelSelector']['matchLabels'] = {
 ws['inference']['preset']['name'] = os.environ['MODEL']
 print(json.dumps(ws, indent=2))
 PY
-# 创建前保存 Racer/origin 指标快照，尤其是 racer-first；见下文。
+# Save a Racer/origin metrics snapshot before creation, especially for racer-first; see below.
 date -u +%FT%TZ > "$RESULTS/$CASE.apply-start.txt"
 kubectl create -f "$RESULTS/$CASE.workspace.json"
 kubectl -n "$NS" get workspace "$WS" -w
 ```
 
-看到 Ready 后退出 watch，继续以下检查；startup probe 成功后 liveness 才开始运行，因此首次 Ready、模型加载或 benchmark 成功并不代表探针正常，还需观察后续 restartCount 和 events。若出现 Failed、调度失败或长时间未就绪，检查事件并停止该轮，不把重试后的加载标记成“冷启动”。模型首次 mirror/download 时间要单独记录；进行性能比较前，应确认相同 ModelMirror 已 Ready，并记录对象版本/ETag/大小，不能把下载到 Blob 的时间归入 Racer 加载性能。
+Exit the watch when Ready appears, then continue with the checks below. Liveness probes start only after the startup probe succeeds, so initial readiness, model loading, or a successful benchmark does not prove that the probes are healthy. Observe subsequent restartCount values and events as well. If the state is Failed, scheduling fails, or readiness takes too long, inspect events and stop that round; do not label a load after retries as a "cold start." Record the initial model mirror/download time separately. Before comparing performance, confirm that the same ModelMirror is Ready and record object versions/ETags/sizes. Do not count download time into Blob as Racer loading performance.
 
 ```bash
 kubectl -n "$NS" get pods -l "kaito.sh/workspace=$WS" -o wide
@@ -586,7 +586,7 @@ kubectl -n "$NS" get pod "$POD" \
   -o jsonpath='{range .status.containerStatuses[*]}{.name}{" image="}{.image}{" imageID="}{.imageID}{" restarts="}{.restartCount}{"\n"}{end}'
 ```
 
-**模型已加载却反复重启时，先检查探针。** 已遇到的明确故障是推理容器 liveness 执行 `python3 /workspace/vllm/lmcache_server.py --health-check`，但自定义推理镜像缺少该脚本；events 同时出现 `Liveness probe failed: ... No such file or directory` 和 `Container ... failed liveness probe, will be restarted`。这是镜像/控制器探针不兼容，不应仅凭退出码 `137` 判断 OOM，也不能归因于此前的 Racer 502。
+**If the model loads but the container repeatedly restarts, check the probes first.** One confirmed failure was an inference-container liveness probe running `python3 /workspace/vllm/lmcache_server.py --health-check` while the custom inference image lacked that script. Events showed both `Liveness probe failed: ... No such file or directory` and `Container ... failed liveness probe, will be restarted`. This is an incompatibility between the image and the controller's probe. Do not diagnose OOM solely from exit code `137` or attribute it to the earlier Racer 502.
 
 ```bash
 kubectl -n "$NS" get events \
@@ -596,28 +596,28 @@ kubectl -n "$NS" get pod "$POD" \
   -o jsonpath='{range .status.containerStatuses[*]}{.name}{" lastState="}{.lastState}{"\n"}{end}'
 ```
 
-优先重新构建包含所需脚本及依赖、与控制器探针兼容的 runtime，使用新 tag/digest 更新对应 binding，再核对生成工作负载的实际 imageID。不要只重复重启旧镜像或停用 liveness 掩盖问题。若改用 HTTP `/health`，须通过受支持的配置源实施，并确认不会丢失所需的 LMCache 健康检查；不要直接修改会被控制器覆盖的 Pod。
+Prefer rebuilding the runtime with the required scripts and dependencies so that it is compatible with the controller's probes. Update the corresponding binding with a new tag/digest, then verify the actual imageID of the generated workload. Do not merely restart the old image repeatedly or disable liveness to hide the issue. If switching to HTTP `/health`, do so through a supported configuration source and confirm that required LMCache health checks are not lost. Do not directly modify a Pod that the controller will overwrite.
 
-逐一检查**全部 rank**：模型、dtype/量化、并行度、vLLM 参数、GPU 型号一致。Racer runtime 应基于与 Azure 基线相同的 base **digest** 构建，记录各应用镜像的实际 `imageID` 和 vLLM/runai-model-streamer 版本；不能拿不同 base 版本（或同 tag 不同 digest）的普通 runtime 与 Racer runtime 得出缓存加速比。未对齐时只能报告各自功能验证结果。
+Check **every rank** individually: the model, dtype/quantization, parallelism, vLLM arguments, and GPU model must be consistent. Build the Racer runtime from the same base **digest** as the Azure baseline, and record the actual `imageID` and vLLM/runai-model-streamer versions for each application image. Do not derive a cache speedup ratio by comparing an ordinary runtime and a Racer runtime built from different base versions (or the same tag with different digests). If they are not aligned, report only their respective functional validation results.
 
-Racer 两组必须有正确 provider env 和 `racer-object` native sidecar（`restartPolicy: Always`），挂载 `/run/racer/${CACHE_NAME}/client`，运行 `sidecar --api=azure --cache=... --listen=127.0.0.1:18080`。Azure 组应走直接 Azure，而非 Racer/本地完整权重缓存；不要关闭 ModelStreaming。不要再开启 Racer webhook 的重复注入标签。
+Both Racer cases must have the correct provider environment variables and a `racer-object` native sidecar (`restartPolicy: Always`), mount `/run/racer/${CACHE_NAME}/client`, and run `sidecar --api=azure --cache=... --listen=127.0.0.1:18080`. The Azure case must read directly from Azure, not Racer or a complete local weight cache; do not disable ModelStreaming. Do not enable the Racer webhook labels that would cause duplicate injection.
 
-**记录启动时间和缓存证据：**
-- 从保存的 Pod JSON 取 `metadata.creationTimestamp`、`PodScheduled`/`Ready` condition 的 `lastTransitionTime`；Pod 创建→Ready 是端到端时间，不是纯模型加载时间。
-- 用 timestamped runtime 日志中的加载开始/完成信息计算模型加载耗时；镜像拉取、调度、镜像准备、CUDA/JIT、HTTP server 启动等分别说明，不将总启动差值全部归因于存储。
-- 每轮开始前和结束后保存 Racer/origin 的实际监控快照及对应节点 dataplane/sidecar 日志；使用所部署版本真实提供的指标名，比较 origin 读取字节、请求/错误和缓存命中变化。计数器重启清零或其他客户端流量会污染差值。
-- `racer-first` 只有在权重未被预读、缓存未命中且有 origin 读取证据时才算冷缓存；无法证明则标记 `cache-state=unknown`。Range 预读放在加载测量之后。**不清空/格式化共享 NVMe，不删除共享 cache、ModelMirror 或 identity 来制造冷缓存。**
-- `racer-warm` 保留同一节点/缓存/不可变对象，但必须重新创建推理 Pod。若命中证据不足或容量不足发生淘汰，不能宣称热缓存加速。
+**Record startup timing and cache evidence:**
+- Extract `metadata.creationTimestamp` and the `lastTransitionTime` of the `PodScheduled`/`Ready` conditions from the saved Pod JSON. Pod creation → Ready is end-to-end time, not pure model-loading time.
+- Calculate model-loading duration from the load-start/load-completion entries in timestamped runtime logs. Account separately for image pulling, scheduling, image preparation, CUDA/JIT, HTTP server startup, and other stages; do not attribute the entire startup-time difference to storage.
+- Before and after each round, save actual Racer/origin monitoring snapshots and the corresponding node dataplane/sidecar logs. Use metric names actually provided by the deployed version to compare changes in origin bytes read, requests/errors, and cache hits. Counter resets after restarts or traffic from other clients can contaminate the deltas.
+- Count `racer-first` as a cold-cache run only if the weights have not been prefetched, there are cache misses, and there is evidence of origin reads. If this cannot be established, label it `cache-state=unknown`. Perform Range pre-reads after measuring model loading. **Do not clear/format shared NVMe or delete a shared cache, ModelMirror, or identity to manufacture a cold cache.**
+- For `racer-warm`, retain the same node/cache/immutable objects, but recreate the inference Pod. Do not claim a warm-cache speedup if cache-hit evidence is insufficient or insufficient capacity causes eviction.
 
-### 5.3 发送真实推理请求
+### 5.3 Send a real inference request
 
-在单独终端执行，只绑定本机，退出或切换 CASE 时用 Ctrl-C 停止：
+Run this in a separate terminal, binding only to localhost. Stop it with Ctrl-C when exiting or switching CASE:
 
 ```bash
 kubectl -n "$NS" port-forward --address 127.0.0.1 "pod/$POD" 18000:5000
 ```
 
-在原终端查询模型 ID 并请求推理（5000 是 KAITO runtime 默认 HTTP 端口，先核对实际 Pod）：
+In the original terminal, query the model ID and request inference (5000 is the default KAITO runtime HTTP port; verify the actual Pod first):
 
 ```bash
 export API=http://127.0.0.1:18000
@@ -645,11 +645,11 @@ print(r['usage'])
 PY
 ```
 
-这是基础正确性检查，不是模型质量评测；不要要求三组输出逐字节相同。错误、空输出或不合理回答应先诊断，不能仅凭 HTTP 200 验收。
+This is a basic correctness check, not a model-quality evaluation; do not require byte-for-byte identical output across the three cases. Diagnose errors, empty output, or unreasonable answers before proceeding. HTTP 200 alone is not sufficient for acceptance.
 
-### 5.4 测首响应延迟和生成吞吐
+### 5.4 Measure first-response latency and generation throughput
 
-以下小规模流式测试只依赖 Python 标准库，先运行 1 次预热，再分别以并发 1/4 发起 20 个请求，每个最多生成 128 tokens。它测**模型 Ready 后**的服务性能，不包含权重加载。正式负载测试应在获批时段增加样本量；20 次的 P95 仅作 smoke benchmark，不能作为生产 SLA。
+The following small-scale streaming test uses only the Python standard library. It runs one warm-up request, then sends 20 requests at each concurrency level of 1/4, generating at most 128 tokens per request. It measures serving performance **after the model is Ready**, excluding weight loading. For formal load testing, increase the sample size during an approved window. P95 from 20 requests is only a smoke benchmark, not a production SLA.
 
 ```bash
 cat > "$RESULTS/bench.py" <<'PY'
@@ -697,7 +697,7 @@ def percentile(rows, key, p):
     values = sorted(r[key] for r in rows)
     return values[max(0, math.ceil(p*len(values))-1)]
 
-request(-1)  # 预热，不计入结果；每轮使用相同请求集合。
+request(-1)  # Warm-up, excluded from results; use the same request set in every round.
 concurrency = int(os.environ.get('CONCURRENCY', '1'))
 start = time.perf_counter()
 with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
@@ -715,13 +715,13 @@ CONCURRENCY=1 python3 "$RESULTS/bench.py" > "$RESULTS/$CASE.c1.json"
 CONCURRENCY=4 python3 "$RESULTS/bench.py" > "$RESULTS/$CASE.c4.json"
 ```
 
-这里 `ttft_s` 是客户端观察到的首个**非空 content chunk** 延迟；`output_tokens_per_s` 是包含 prefill/排队的请求端到端输出速率，不等于纯 decode tokens/s。并发场景使用 aggregate 吞吐，不能把各请求速率简单相加。若服务不支持 SSE usage，停止并适配其实际 API，不能用字符数冒充 token 数。
+Here, `ttft_s` is the client-observed latency to the first **nonempty content chunk**. `output_tokens_per_s` is the request's end-to-end output rate, including prefill/queueing, not pure decode tokens/s. Use aggregate throughput for concurrent requests rather than simply adding per-request rates. If the service does not support SSE usage, stop and adapt the test to its actual API; do not substitute character counts for token counts.
 
-三组使用相同客户端、请求集合、顺序和 prefix/KV/LMCache 配置，记录实际 token 数。port-forward 会引入额外延迟，以上用于同条件 smoke 对比；高负载结论应使用相同节点位置的集群内客户端。Racer 优化的是权重读取/冷启动，**不预期常驻 GPU 后稳态 tokens/s 必然提升**。
+Use the same client, request set, order, and prefix/KV/LMCache configuration for all three cases, and record actual token counts. Port-forwarding adds latency, so the procedure above is for smoke comparisons under identical conditions. High-load conclusions should use an in-cluster client with the same node placement. Racer optimizes weight reads/cold starts; **steady-state tokens/s is not necessarily expected to improve once the model resides on the GPU**.
 
-### 5.5 补充读取验收、释放测试资源和汇总
+### 5.5 Perform supplementary read validation, release test resources, and summarize
 
-Racer 两组完成加载测量后，在每个 rank 的应用容器内做真实 Range 读取，验证 sidecar 路径和返回契约（HTTP 路径是 `/<container>/<blob-key>`）：
+After measuring loading in each Racer case, perform a real Range read inside every rank's application container to validate the sidecar path and response contract (the HTTP path is `/<container>/<blob-key>`):
 
 ```bash
 export BLOB_KEY=YOUR_ACTUAL_SAFETENSORS_BLOB_KEY
@@ -738,9 +738,9 @@ print(r.status, r.headers['Content-Range'], body.hex())
 PY
 ```
 
-403 排查 account/container 和 origin FIC/RBAC；503/hostPath 失败排查目标节点 dataplane/socket。检查真正使用了审核过的 NVMe，没有文件 slab 回退；Ready 或单次 Range 成功不能替代完整模型读取证据。
+For 403 responses, check account/container and origin FIC/RBAC. For 503 responses or hostPath failures, check the target node's dataplane/socket. Verify that the reviewed NVMe devices are actually used, with no fallback to file slabs. Ready status or a single successful Range request cannot replace evidence of reading the complete model.
 
-保存该轮日志/指标/推理结果后，停止 port-forward。**只有以下名称和标签都属于本次测试且允许删除时**才释放测试 Workspace；不删除 Namespace、ServiceAccount、ModelMirror、缓存或现有业务 Workspace：
+After saving the round's logs/metrics/inference results, stop port-forwarding. Release the test Workspace **only if both its name and label below belong to this test and deletion is permitted**. Do not delete the Namespace, ServiceAccount, ModelMirror, cache, or any existing serving Workspace:
 
 ```bash
 case "$WS" in
@@ -755,10 +755,12 @@ kubectl -n "$NS" delete workspace "$WS" --wait=true --timeout=5m
 kubectl -n "$NS" get pods -l "kaito.sh/workspace=$WS" -o wide
 ```
 
-确认关联推理 Pod 已退出、GPU 已释放，再回到 5.2 选择下一 CASE；不删除共享模型资源。若有获准暂停的原业务，三组结束后按事先保存的恢复方案恢复，并重新验证服务。
+Confirm that the associated inference Pods have exited and the GPU has been released before returning to section 5.2 to select the next CASE. Do not delete shared model resources. If an existing service was paused with approval, restore it using the previously saved recovery plan after all three cases finish, and revalidate the service.
 
-最终按三组汇总：模型/对象版本、镜像和库版本、GPU、缓存状态证据、mirror/拉镜像耗时、Pod→Ready、模型加载耗时、TTFT P50/P95、端到端延迟 P95、aggregate tokens/s、实际输出 token 数、错误和 origin 字节增量。只有配置一致且冷/热状态有证据时才计算加载加速比；未实测的栏位填“未测”，不填写推算收益。
+Finally, summarize all three cases: model/object versions, image and library versions, GPU, cache-state evidence, mirror/image-pull time, Pod → Ready time, model-loading duration, TTFT P50/P95, end-to-end latency P95, aggregate tokens/s, actual output token counts, errors, and origin-byte deltas. Calculate loading speedup ratios only when configurations match and cold/warm states are supported by evidence. Mark unmeasured fields as "not measured"; do not fill in estimated gains.
 
-## 验证边界
+## Validation boundaries
 
-此前 PoC 记录过 Go controller/provider 单测、provider race、9 项真实 `.so` ABI 测试、控制器编译及 Helm 渲染；不代表这些检查在每次文档升级中均已重跑。本次 v0.27.0 升级核对了 tag 源码、发行包校验和、CLI 帮助、overrides 离线校验及 release BOM/公开镜像 manifest。源码中的 sidecar flags、`/run/racer/<cache>/client`、`/<container>/<blob>`、单 Range/206/Content-Range 契约仍与 provider 一致，无需改变 KAITO provider ABI；这不是运行真实 v0.27.0 dataplane 的集成测试。本次重跑的 controller/provider 普通单测、Helm lint/render、10 个存储解析 mock 场景及 Bash 语法检查通过；环境缺少 GNU Make 和 C compiler，无法重跑完整 Make 检查、race 或 `.so` ABI 测试。后续集群检查已确认自定义 controller 镜像在运行，Racer DaemonSet 在补充 `sku=gpu:NoSchedule` toleration 后达到 `DESIRED=CURRENT=READY=1`；这些观察不代表镜像构建可复现性、NVMe 使用或 Azure origin 读取已验收。**本文新增的三组真实模型/性能流程尚未执行，没有性能结果。** 本地语法/mock 检查不能替代以上部署验收。
+Earlier PoC records include Go controller/provider unit tests, provider race tests, 9 real `.so` ABI tests, controller compilation, and Helm rendering; this does not mean these checks were rerun for every documentation update. The v0.27.0 upgrade checked the tagged source, release-package checksums, CLI help, offline override validation, and release BOM/public image manifests. The sidecar flags, `/run/racer/<cache>/client`, `/<container>/<blob>`, and single-Range/206/Content-Range contract in the source remain consistent with the provider, so no KAITO provider ABI change is required. This is not an integration test running the real v0.27.0 dataplane. An earlier update reran the controller/provider ordinary unit tests, Helm lint/render, 10 storage-resolution mock scenarios, and Bash syntax checks successfully. That validation environment lacked GNU Make and a C compiler, so the full Make checks, race tests, and `.so` ABI tests could not be rerun. Subsequent cluster checks confirmed that the custom controller image was running and the Racer DaemonSet reached `DESIRED=CURRENT=READY=1` after the `sku=gpu:NoSchedule` toleration was added. These observations do not establish acceptance of image-build reproducibility, NVMe use, or Azure origin reads. **The three-case real-model/performance procedure added to this document has not been executed, and no performance results are available.** Local syntax/mock checks cannot replace the deployment acceptance testing above.
+
+For this English-only revision, validation covered the absence of Chinese characters, Bash syntax, embedded Python syntax, relative links, pinned hashes, and preservation of command logic. Application tests were not completed: GNU Make and a C compiler were unavailable, and the local Go installation lacked its standard-library sources. The URL-escaping test fixture now uses an equivalent Unicode escape without changing its runtime string value. No deployment, cluster test, or performance measurement was performed for this revision.
