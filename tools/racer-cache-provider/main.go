@@ -24,6 +24,7 @@ import "C"
 import (
 	"errors"
 	"os"
+	"runtime/debug"
 	"unsafe"
 )
 
@@ -105,6 +106,12 @@ func shutdown() {
 	processProvider.Do(func() { processProvider.p, processProvider.err = newProvider(os.Getenv) })
 	if processProvider.p != nil {
 		processProvider.p.client.CloseIdleConnections()
+		if processProvider.p.pages != nil {
+			// Return the page buffers to the OS now: once loading ends, the
+			// process may not allocate enough to trigger a collection for minutes.
+			processProvider.p.pages.clear()
+			debug.FreeOSMemory()
+		}
 	}
 }
 
