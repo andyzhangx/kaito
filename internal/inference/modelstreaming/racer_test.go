@@ -104,6 +104,7 @@ func TestRacerStreamingPod(t *testing.T) {
 	require.Equal(t, "account123", env["AZURE_STORAGE_ACCOUNT_NAME"])
 	require.Equal(t, "1", env["RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_ENABLED"])
 	require.Equal(t, "http://127.0.0.1:18080", env["KAITO_RACER_ENDPOINT"])
+	require.Equal(t, "256", env["KAITO_RACER_PAGE_CACHE_PAGES"])
 	require.Len(t, spec.InitContainers, 1)
 	sidecar := spec.InitContainers[0]
 	require.Equal(t, "racer-object", sidecar.Name)
@@ -124,6 +125,23 @@ func TestRacerStreamingPod(t *testing.T) {
 	ctx2, spec2, cfg2 := racerFixture()
 	require.NoError(t, SetStreamingConfig(cfg2, "org/model", "streaming-sa")(ctx2, spec2))
 	require.Equal(t, spec, spec2)
+}
+
+func TestRacerPageCacheReplacesExistingEnv(t *testing.T) {
+	installBinding(t)
+	ctx, spec, cfg := racerFixture()
+	spec.Containers[0].Env = append(spec.Containers[0].Env,
+		corev1.EnvVar{Name: "KAITO_RACER_PAGE_CACHE_PAGES", Value: "64"},
+		corev1.EnvVar{Name: "KAITO_RACER_PAGE_CACHE_PAGES", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+	)
+	require.NoError(t, SetStreamingConfig(cfg, "org/model", "streaming-sa")(ctx, spec))
+	var pages []corev1.EnvVar
+	for _, e := range spec.Containers[0].Env {
+		if e.Name == "KAITO_RACER_PAGE_CACHE_PAGES" {
+			pages = append(pages, e)
+		}
+	}
+	require.Equal(t, []corev1.EnvVar{{Name: "KAITO_RACER_PAGE_CACHE_PAGES", Value: "256"}}, pages)
 }
 
 func TestRacerDisabledPreservesOriginalPath(t *testing.T) {
