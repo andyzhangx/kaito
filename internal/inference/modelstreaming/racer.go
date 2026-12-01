@@ -180,7 +180,6 @@ func applyRacer(ctx *builder.WorkspaceGeneratorContext, spec *corev1.PodSpec, cf
 		"KAITO_RACER_ENDPOINT":                            "http://127.0.0.1:18080",
 		"KAITO_RACER_ACCOUNT":                             b.Account, "KAITO_RACER_CONTAINER": b.Container,
 		"KAITO_RACER_TIMEOUT_MS": "30000", "KAITO_RACER_MAX_ATTEMPTS": "3", "KAITO_RACER_MAX_CONCURRENCY": "16",
-		"KAITO_RACER_PAGE_CACHE_PAGES": "256",
 	}
 	kept := make([]corev1.EnvVar, 0, len(app.Env)+len(env))
 	for _, e := range app.Env {
@@ -189,7 +188,7 @@ func applyRacer(ctx *builder.WorkspaceGeneratorContext, spec *corev1.PodSpec, cf
 		}
 	}
 	// Explicit stable order avoids an endless StatefulSet rollout diff.
-	for _, name := range []string{"RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_ENABLED", "RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_LIB", "KAITO_RACER_ENDPOINT", "KAITO_RACER_ACCOUNT", "KAITO_RACER_CONTAINER", "KAITO_RACER_TIMEOUT_MS", "KAITO_RACER_MAX_ATTEMPTS", "KAITO_RACER_MAX_CONCURRENCY", "KAITO_RACER_PAGE_CACHE_PAGES"} {
+	for _, name := range []string{"RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_ENABLED", "RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_LIB", "KAITO_RACER_ENDPOINT", "KAITO_RACER_ACCOUNT", "KAITO_RACER_CONTAINER", "KAITO_RACER_TIMEOUT_MS", "KAITO_RACER_MAX_ATTEMPTS", "KAITO_RACER_MAX_CONCURRENCY"} {
 		kept = append(kept, corev1.EnvVar{Name: name, Value: env[name]})
 	}
 	app.Env = kept
