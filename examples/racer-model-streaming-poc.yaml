@@ -1,13 +1,3 @@
-# POC TEMPLATE ONLY: replace identity and validate the preset/GPU size.
-# Qwen3-Coder has ~30B total weights, not 3B; verify VRAM, KV cache and context limits.
-# Install and authorize Racer independently using the deployment guide.
-# Configure the existing controller with kubectl edit deployment; see guide step 4.
-# default already exists; never delete this namespace during cleanup.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: default
----
 # Inference and Racer origin use different ServiceAccounts/FIC subjects;
 # they may reuse the same managed identity (including the kubelet identity).
 # This SA needs subject system:serviceaccount:default:model-reader.
