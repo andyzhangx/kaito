@@ -103,6 +103,7 @@ func TestRacerStreamingPod(t *testing.T) {
 	require.Equal(t, "yes", env["KEEP"])
 	require.Equal(t, "account123", env["AZURE_STORAGE_ACCOUNT_NAME"])
 	require.Equal(t, "1", env["RUNAI_STREAMER_EXPERIMENTAL_AZURE_CACHE_ENABLED"])
+	require.Equal(t, "1", env["SPT_NOENV"])
 	require.Equal(t, "http://127.0.0.1:18080", env["KAITO_RACER_ENDPOINT"])
 	require.Len(t, spec.InitContainers, 1)
 	sidecar := spec.InitContainers[0]
@@ -126,6 +127,23 @@ func TestRacerStreamingPod(t *testing.T) {
 	require.Equal(t, spec, spec2)
 }
 
+func TestRacerOverridesExistingSPTNoEnv(t *testing.T) {
+	installBinding(t)
+	ctx, spec, cfg := racerFixture()
+	spec.Containers[0].Env = append(spec.Containers[0].Env,
+		corev1.EnvVar{Name: "SPT_NOENV", Value: "0"},
+		corev1.EnvVar{Name: "SPT_NOENV", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
+	)
+	require.NoError(t, SetStreamingConfig(cfg, "org/model", "streaming-sa")(ctx, spec))
+	var matches []corev1.EnvVar
+	for _, env := range spec.Containers[0].Env {
+		if env.Name == "SPT_NOENV" {
+			matches = append(matches, env)
+		}
+	}
+	require.Equal(t, []corev1.EnvVar{{Name: "SPT_NOENV", Value: "1"}}, matches)
+}
+
 func TestRacerDisabledPreservesOriginalPath(t *testing.T) {
 	installBinding(t)
 	for _, mode := range []string{"", "disabled"} {
@@ -135,6 +153,15 @@ func TestRacerDisabledPreservesOriginalPath(t *testing.T) {
 		require.Equal(t, "original:v1", spec.Containers[0].Image)
 		require.Empty(t, spec.InitContainers)
 		require.Empty(t, spec.Volumes)
+		for _, env := range spec.Containers[0].Env {
+			require.NotEqual(t, "SPT_NOENV", env.Name)
+		}
+		// Non-Racer generation must also preserve an existing user value.
+		ctx, spec, cfg = racerFixture()
+		ctx.Workspace.Annotations[AnnotationModelCache] = mode
+		spec.Containers[0].Env = append(spec.Containers[0].Env, corev1.EnvVar{Name: "SPT_NOENV", Value: "0"})
+		require.NoError(t, SetStreamingConfig(cfg, "org/model", "sa")(ctx, spec))
+		require.Contains(t, spec.Containers[0].Env, corev1.EnvVar{Name: "SPT_NOENV", Value: "0"})
 	}
 }
 
