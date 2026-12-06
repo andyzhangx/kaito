@@ -317,7 +317,9 @@ The above is the first-install procedure. The Racer DaemonSet/Pod has been obser
 
 ## Step 3: Build and push the KAITO controller and runtime
 
-**A new dedicated base image is not required.** Reuse an existing, pullable, compatible KAITO vLLM runtime that preserves the Ray/vLLM environment and includes `runai-model-streamer` and `runai-model-streamer-azure`, **both at 0.16.0**. The example below uses `0.7.1`, already published in MCR, matching the default base image in the Racer Dockerfile. It builds only the controller and a derived runtime containing the provider; it does not change the base-image configuration of other presets in this branch. The Dockerfile runs runtime/ABI checks. After a successful build, you must still validate the health-check scripts in the image and complete inference in the cluster.
+For vLLM 0.34.0's no-clone loading path, use `runai-model-streamer` and `runai-model-streamer-azure` **both at 0.17.1**, with the actual `owned` API. Rebuild the existing **kaito-base** image from this branch if its previous build contains 0.16.0, then rebuild the derived **kaito-vllm-racer** runtime. No separate streaming-base target is needed. Do not reuse the Dockerfile's historical default merely because its tag exists. The Dockerfiles check dependencies, `owned` support and the native provider ABI; successful builds still require GPU/model-read validation.
+
+For an existing deployment, this dependency-only change does **not** require rebuilding the workspace controller, the Go `racer-object` sidecar, or Racer's own dataplane/control-plane images. If `lmcache-mp-server` uses the old kaito-base image, update that sidecar to the rebuilt base as well; this is not an additional image build. The controller build below is needed for first-time POC deployment, not for applying only this dependency fix.
 
 ```bash
 set -e # Stop on build/check failure; do not push an unchecked image.
@@ -325,10 +327,14 @@ git clone --branch poc/racer-model-streaming https://github.com/andyzhangx/kaito
 cd kaito
 export REGISTRY=YOUR_REGISTRY
 export OUTPUT_TYPE=type=docker ARCH=amd64 PLATFORMS=linux/amd64
-export VERSION=0.13.0-racer
-export EXISTING_RUNTIME_BASE=mcr.microsoft.com/aks/kaito/kaito-base:0.7.1
-# Use a new runtime tag for each rebuild; do not overwrite a deployed tag.
-export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:0.13.0-racer2"
+export VERSION=0.13.0-racer-runai0171
+export KAITO_BASE_IMG_NAME=kaito-base KAITO_BASE_IMG_TAG="$VERSION"
+export EXISTING_RUNTIME_BASE="$REGISTRY/$KAITO_BASE_IMG_NAME:$KAITO_BASE_IMG_TAG"
+# Use new tags for both images; do not overwrite deployed tags.
+export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:$VERSION"
+make docker-build-kaito-base ARCH=amd64
+docker push "$EXISTING_RUNTIME_BASE"
+# First-time POC only; skip for an existing controller applying this dependency fix.
 make docker-build-workspace ARCH=amd64
 docker buildx build --platform linux/amd64 --load \
   --build-arg KAITO_BASE_IMAGE="$EXISTING_RUNTIME_BASE" \
@@ -340,19 +346,20 @@ docker run --rm --entrypoint python3 "$RACER_STREAMING_IMAGE" \
 docker run --rm --entrypoint python3 "$RACER_STREAMING_IMAGE" -c \
   'from pathlib import Path; paths = [Path("/workspace/vllm/inference_api.py"), Path("/workspace/vllm/benchmark_entrypoint.py"), Path("/workspace/vllm/lmcache_server.py")]; missing = [str(p) for p in paths if not p.is_file()]; assert not missing, f"Missing runtime/probe scripts: {missing}"; print("Runtime/probe scripts: OK")'
 
+# First-time POC only; skip if the controller was not rebuilt above.
 docker push "$REGISTRY/workspace:$VERSION"
 docker push "$RACER_STREAMING_IMAGE"
 ```
 
-`type=docker` / `--load` loads images locally only; it does not push them. An isolated builder must be able to pull the existing runtime from the registry. `KAITO_BASE_IMAGE` is the build argument actually used by this Dockerfile, not a requirement to build another image. These KAITO build commands do not produce Racer's own images.
+`type=docker` / `--load` loads images locally only; it does not push them. An isolated builder must be able to pull the newly built compatible base from the registry. `KAITO_BASE_IMAGE` is the build argument actually used by the Racer Dockerfile. These KAITO build commands do not produce Racer's own images.
 
 Alternatively, use the following make command instead of `docker buildx build` above. The base-image registry and output image can be specified separately:
 
 ```bash
 make docker-build-racer-streaming \
   ARCH=amd64 PLATFORMS=linux/amd64 \
-  REGISTRY=mcr.microsoft.com/aks/kaito \
-  KAITO_BASE_IMG_NAME=kaito-base KAITO_BASE_IMG_TAG=0.7.1 \
+  REGISTRY="$REGISTRY" \
+  KAITO_BASE_IMG_NAME="$KAITO_BASE_IMG_NAME" KAITO_BASE_IMG_TAG="$KAITO_BASE_IMG_TAG" \
   RACER_STREAMING_IMAGE="$RACER_STREAMING_IMAGE" \
   OUTPUT_TYPE=type=docker
 ```

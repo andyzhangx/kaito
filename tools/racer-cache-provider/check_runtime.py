@@ -18,6 +18,7 @@ An optional first argument overrides the provider path for local diagnostics.
 """
 import ctypes
 import importlib.metadata
+import inspect
 import sys
 from pathlib import Path
 
@@ -30,8 +31,13 @@ def main():
     except importlib.metadata.PackageNotFoundError as error:
         raise SystemExit('Core and Azure Model Streamer must be installed in the KAITO base') from error
     versions = {name: dist.version for name, dist in distributions.items()}
-    if any(version != '0.16.0' for version in versions.values()):
-        raise SystemExit(f'POC requires the audited core/Azure 0.16.0 wheel pair: {versions}')
+    if any(version != '0.17.1' for version in versions.values()):
+        raise SystemExit(f'POC requires the audited core/Azure 0.17.1 wheel pair: {versions}')
+    from runai_model_streamer.safetensors_streamer.safetensors_streamer import (
+        SafetensorsStreamer,
+    )
+    if 'owned' not in inspect.signature(SafetensorsStreamer.stream_files).parameters:
+        raise SystemExit('RunAI streamer lacks the owned tensor API required by vLLM')
     azure = distributions['runai-model-streamer-azure']
     matches = [Path(azure.locate_file(f)) for f in (azure.files or [])
                if str(f).endswith('libstreamerazure.so')]
@@ -47,7 +53,7 @@ def main():
         raise SystemExit('Expected provider ABI 1')
     getattr(provider, 'blob_read')
     getattr(provider, 'shutdown')
-    print('Provider ABI 1 loaded; core/Azure 0.16.0 pair and native loader markers verified.')
+    print('Provider ABI 1 loaded; core/Azure 0.17.1, owned tensors and native loader markers verified.')
     print('This does not validate vLLM/GPU loading or Racer connectivity.')
 
 

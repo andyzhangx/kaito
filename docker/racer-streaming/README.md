@@ -2,26 +2,29 @@
 
 See [deployment and validation guide](../../docs/racer-model-streaming-poc.md).
 
-Reuse the existing **kaito-base** image. There is no separate streaming-base
+Build or select a compatible **kaito-base** image. A base with the old 0.16.0
+streamer pins must be rebuilt for this change. There is no separate streaming-base
 image or build target. The Racer Make target derives its input from the existing
 `REGISTRY`, `KAITO_BASE_IMG_NAME`, and `KAITO_BASE_IMG_TAG` settings and passes it
 to the Dockerfile's internal `KAITO_BASE_IMAGE` build argument.
 
-The current preset pins the core/Azure Model Streamer wheel pair to 0.16.0.
-The published Linux x86_64 wheels support the required cache ABI; no
+The current preset pins the core/Azure Model Streamer wheel pair to 0.17.1,
+which exposes the `owned` API needed by vLLM 0.34.0's no-clone loading path.
+The published Linux x86_64 wheels retain the native cache-loader markers; no
 source-built streamer or Python loader monkey-patch is required. The runtime
-build checks both versions, native cache-loader markers, and dlopens the
+build checks both versions, the actual `owned` API, native cache-loader markers,
+and dlopens the
 provider to verify `cache_abi_version() == 1`, `blob_read`, and `shutdown`.
 These checks do **not** establish end-to-end GPU/cache correctness.
 
 ```bash
 export REGISTRY=andyzhangx OUTPUT_TYPE=type=docker ARCH=amd64
-export PLATFORMS=linux/amd64 VERSION=0.13.0-racer
+export PLATFORMS=linux/amd64 VERSION=0.13.0-racer-runai0171
 export KAITO_BASE_IMG_NAME=kaito-base
 export KAITO_BASE_IMG_TAG="$VERSION"
 export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:$VERSION"
 
-# Optional: skip these two lines if that compatible kaito-base already exists.
+# Skip only if this base already contains the checked core/Azure 0.17.1 pair.
 make docker-build-kaito-base ARCH=amd64
 docker push "$REGISTRY/$KAITO_BASE_IMG_NAME:$KAITO_BASE_IMG_TAG"
 

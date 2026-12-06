@@ -1,5 +1,5 @@
 # Build from the repository root; the base must contain the audited
-# runai-model-streamer{,-azure}==0.16.0 wheel pair. No wheel replacement here.
+# runai-model-streamer{,-azure}==0.17.1 wheel pair. No wheel replacement here.
 # Keep FROM valid without build arguments; callers can override this runtime.
 ARG KAITO_BASE_IMAGE=mcr.microsoft.com/aks/kaito/kaito-base:0.7.1
 FROM golang:1.26.10-bookworm AS go-toolchain
