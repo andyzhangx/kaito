@@ -1,3 +1,6 @@
+# Use the rebuilt kaito-base as the controller binding runtimeImage; no derived
+# Racer runtime image is needed. The racer-object sidecar and Racer DaemonSet
+# must still be configured separately; see docs/racer-model-streaming-poc.md.
 # Inference and Racer origin use different ServiceAccounts/FIC subjects;
 # they may reuse the same managed identity (including the kubelet identity).
 # This SA needs subject system:serviceaccount:default:model-reader.

@@ -317,28 +317,23 @@ The above is the first-install procedure. The Racer DaemonSet/Pod has been obser
 
 ## Step 3: Build and push the KAITO controller and runtime
 
-For vLLM 0.34.0's no-clone loading path, use `runai-model-streamer` and `runai-model-streamer-azure` **both at 0.17.1**, with the actual `owned` API. Rebuild the existing **kaito-base** image from this branch if its previous build contains 0.16.0, then rebuild the derived **kaito-vllm-racer** runtime. No separate streaming-base target is needed. Do not reuse the Dockerfile's historical default merely because its tag exists. The Dockerfiles check dependencies, `owned` support and the native provider ABI; successful builds still require GPU/model-read validation.
+Build only **kaito-base** for the inference runtime. The GPU base now compiles and installs the native Racer provider at `/opt/kaito/racer/libkaito_racer_cache.so` and runs `check_runtime.py` during the build. There is no derived Racer runtime image or separate streaming build target. For vLLM 0.34.0's no-clone loading path, `runai-model-streamer` and `runai-model-streamer-azure` remain **both at 0.17.1**, with the actual `owned` API. The build checks dependencies, `owned` support, native loader markers and provider ABI 1; successful builds still require GPU/model-read validation.
 
-For an existing deployment, this dependency-only change does **not** require rebuilding the workspace controller, the Go `racer-object` sidecar, or Racer's own dataplane/control-plane images. If `lmcache-mp-server` uses the old kaito-base image, update that sidecar to the rebuilt base as well; this is not an additional image build. The controller build below is needed for first-time POC deployment, not for applying only this dependency fix.
+Installing the provider does **not** enable Racer: the controller binding, feature gates and per-Workspace opt-in below are still required. The CPU base is unchanged. For an existing POC deployment, this runtime-only change does **not** require rebuilding the workspace controller, the Go `racer-object` sidecar, or Racer's own dataplane/control-plane images. The sidecar and Racer DaemonSet remain separate requirements. If `lmcache-mp-server` uses the old kaito-base image, update that sidecar to the rebuilt base as well; this is not an additional image build. The controller build below is needed only for first-time POC deployment.
 
 ```bash
 set -e # Stop on build/check failure; do not push an unchecked image.
 git clone --branch poc/racer-model-streaming https://github.com/andyzhangx/kaito.git
 cd kaito
 export REGISTRY=YOUR_REGISTRY
-export OUTPUT_TYPE=type=docker ARCH=amd64 PLATFORMS=linux/amd64
+export OUTPUT_TYPE=type=docker ARCH=amd64
 export VERSION=0.13.0-racer-runai0171
+# Use a new tag; do not overwrite a deployed image.
 export KAITO_BASE_IMG_NAME=kaito-base KAITO_BASE_IMG_TAG="$VERSION"
-export EXISTING_RUNTIME_BASE="$REGISTRY/$KAITO_BASE_IMG_NAME:$KAITO_BASE_IMG_TAG"
-# Use new tags for both images; do not overwrite deployed tags.
-export RACER_STREAMING_IMAGE="$REGISTRY/kaito-vllm-racer:$VERSION"
+export RACER_STREAMING_IMAGE="$REGISTRY/$KAITO_BASE_IMG_NAME:$KAITO_BASE_IMG_TAG"
 make docker-build-kaito-base ARCH=amd64
-docker push "$EXISTING_RUNTIME_BASE"
-# First-time POC only; skip for an existing controller applying this dependency fix.
+# First-time POC only; skip for an existing compatible controller.
 make docker-build-workspace ARCH=amd64
-docker buildx build --platform linux/amd64 --load \
-  --build-arg KAITO_BASE_IMAGE="$EXISTING_RUNTIME_BASE" \
-  -f docker/racer-streaming/Dockerfile -t "$RACER_STREAMING_IMAGE" .
 
 # Check provider compatibility and scripts used by the controller's probes.
 docker run --rm --entrypoint python3 "$RACER_STREAMING_IMAGE" \
@@ -351,22 +346,19 @@ docker push "$REGISTRY/workspace:$VERSION"
 docker push "$RACER_STREAMING_IMAGE"
 ```
 
-`type=docker` / `--load` loads images locally only; it does not push them. An isolated builder must be able to pull the newly built compatible base from the registry. `KAITO_BASE_IMAGE` is the build argument actually used by the Racer Dockerfile. These KAITO build commands do not produce Racer's own images.
+`type=docker` loads the base image locally only; it does not push it. No intermediate KAITO image needs to be pushed or pulled for another runtime build. These KAITO build commands do not produce Racer's own images. `RACER_STREAMING_IMAGE` above is only a shell convenience for the resulting **base** image, not a make variable or a second image.
 
-Alternatively, use the following make command instead of `docker buildx build` above. The base-image registry and output image can be specified separately:
+For example, the single runtime build command is:
 
 ```bash
-make docker-build-racer-streaming \
-  ARCH=amd64 PLATFORMS=linux/amd64 \
-  REGISTRY="$REGISTRY" \
-  KAITO_BASE_IMG_NAME="$KAITO_BASE_IMG_NAME" KAITO_BASE_IMG_TAG="$KAITO_BASE_IMG_TAG" \
-  RACER_STREAMING_IMAGE="$RACER_STREAMING_IMAGE" \
-  OUTPUT_TYPE=type=docker
+make docker-build-kaito-base REGISTRY=andyzhangx \
+  KAITO_BASE_IMG_NAME=kaito-base KAITO_BASE_IMG_TAG=0.7.1 \
+  ARCH=amd64 OUTPUT_TYPE=type=docker
 ```
 
-After building with make, run the same runtime/script checks above before pushing the image. File existence is only a basic check; it does not mean `--health-check` succeeds in the actual Pod environment. You must ultimately validate the probes and continued operation. A script in the `lmcache-mp-server` sidecar does not substitute for the same script in the inference container, because an exec probe runs inside its own container.
+Run the same runtime/script checks above before pushing the image. File existence is only a basic check; it does not mean `--health-check` succeeds in the actual Pod environment. You must ultimately validate the probes and continued operation. A script in the `lmcache-mp-server` sidecar does not substitute for the same script in the inference container, because an exec probe runs inside its own container.
 
-**Do not put `ARG KAITO_BASE_IMAGE=...` on the make command line.** `ARG` is a Dockerfile instruction; on a make command line it is treated as an additional build target. The make target generates `--build-arg` from `REGISTRY/KAITO_BASE_IMG_NAME:KAITO_BASE_IMG_TAG`. The Dockerfile provides a valid default for `KAITO_BASE_IMAGE` to eliminate the `InvalidDefaultArgInFrom` check warning; a build argument supplied on the command line still overrides that default. The default does not fix an explicitly supplied image that does not exist. Use a new tag or digest when updating a deployment to prevent nodes from reusing an old cached image.
+**Do not put a bare `ARG` on the make command line.** `ARG` is a Dockerfile instruction; make treats it as an additional build target. The base build needs only the variables above, not a `KAITO_BASE_IMAGE` argument. Use a new tag or digest when updating a deployment to prevent nodes from reusing an old cached image.
 
 ## Step 4: Configure the existing KAITO controller
 
@@ -416,14 +408,14 @@ In the editor, locate the **controller container** under `spec.template.spec.con
 3. **Add or modify `--racer-cache-bindings`**: the entire single-quoted string below is **one item** in `args`. If the argument already exists, preserve the other bindings and merge this binding into the same JSON array; do not add a second argument with the same name.
 
    ```yaml
-   - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-vllm-racer:0.13.0-racer2","immutable":true}]'
+   - '--racer-cache-bindings=[{"namespace":"default","account":"YOUR_ACTUAL_STORAGE_ACCOUNT","container":"YOUR_ACTUAL_MIRROR_CONTAINER","cacheName":"kaito-model-cache","objectImage":"ghcr.io/azure/racer-object@sha256:5c43d6c4dd2a18998568be84252040f88f6be7b93ec2e55fdf0ddeb8a92663ba","runtimeImage":"YOUR_REGISTRY/kaito-base:0.13.0-racer-runai0171","immutable":true}]'
    ```
 
    Replace all placeholders before saving:
    - `namespace` is the **model Workspace's namespace**, `default` in this example, not the controller or Racer namespace.
    - For `account` / `container`, use the actual storage location resolved from the Ready ModelMirror in step 1. For `cacheName`, use the ClusterCache name created in step 2. The controller matches the Workspace namespace and actual account/container; enabling Racer without a matching entry causes an error.
    - `objectImage` is the public Racer v0.27.0 sidecar image. Keep it at the same version as the Racer server; it is not the KAITO controller image.
-   - For `runtimeImage`, enter the **actual value** of `$RACER_STREAMING_IMAGE` printed in step 3: the inference image containing the Racer provider. You can also use its immutable image digest. Do not use the controller image, an ordinary base image without the provider, or `latest`.
+   - For `runtimeImage`, enter the **actual value** of `$RACER_STREAMING_IMAGE` printed in step 3: the inference image containing the Racer provider. You can also use its immutable image digest. Do not use the controller image, an older base image without the provider, or `latest`.
    - `immutable: true` is the administrator's commitment not to overwrite existing model blob keys; it does not automatically enable an Azure Blob immutability policy. This provider ABI does not carry an ETag. Use a new container or revision prefix when updating a model to avoid stale cache hits.
 
 **When migrating a model Workspace from `kaito-workspace` to `default` in an existing installation**: if the controller image, feature gates, and other binding fields are already correct, change only `"namespace":"kaito-workspace"` to `"namespace":"default"` in the corresponding JSON object. Do not duplicate the argument or change the controller Deployment's `metadata.namespace`. First repeat step 1 to resolve the actual account/container of the Ready ModelMirror in `default`; keep the original values only after confirming that they still point to the same storage location. Leave bindings used by other Workspaces unchanged. Editing the example YAML does not automatically update the running controller's arguments.

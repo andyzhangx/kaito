@@ -1,4 +1,17 @@
 # syntax=docker/dockerfile:1
+# Build the opt-in Racer provider separately; do not ship the Go toolchain.
+FROM golang:1.26.10-bookworm AS go-toolchain
+# Use a glibc 2.35 baseline compatible with the current bookworm preset.
+FROM ubuntu:22.04 AS provider-builder
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY tools/racer-cache-provider/ ./
+RUN CGO_ENABLED=1 go test ./... \
+    && CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o /out/libkaito_racer_cache.so .
+
 # Keep the host compiler/glibc baseline stable for CUDA runtime JIT compilation.
 # The supported wheel target is Python 3.12, Debian bookworm, Linux amd64.
 FROM python:3.12-slim-bookworm AS dependencies
@@ -59,6 +72,11 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 /tmp/prune_virtualenv_seed_wheels.py && \
     if [ -d /root/.cache/uv ]; then rm -rf /root/.cache/uv; fi && \
     test ! -e /root/.cache/uv
+
+# Install and validate the provider without enabling Racer by default.
+COPY --from=provider-builder /out/libkaito_racer_cache.so /opt/kaito/racer/libkaito_racer_cache.so
+COPY tools/racer-cache-provider/check_runtime.py /opt/kaito/racer/check_runtime.py
+RUN python3 /opt/kaito/racer/check_runtime.py
 
 # 1. Huggingface transformers
 COPY presets/workspace/inference/${MODEL_TYPE}/inference_api.py \

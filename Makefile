@@ -293,10 +293,6 @@ KAITO_CPU_IMG_NAME ?= kaito-base-cpu
 # CPU runtime releases are versioned independently from the GPU base image.
 KAITO_CPU_IMG_TAG ?= 0.0.2
 
-# Racer POC reuses the existing kaito-base image name/tag and adds a provider layer.
-RACER_STREAMING_IMAGE ?= $(REGISTRY)/kaito-vllm-racer:$(IMG_TAG)
-PLATFORMS ?= linux/$(ARCH)
-
 MT_BENCH_IMG_NAME ?= mt-bench-eval
 MT_BENCH_IMG_TAG ?= v0.0.1
 
@@ -327,31 +323,6 @@ docker-build-workspace: docker-buildx ## Build Docker image for workspace.
 		$(BUILD_FLAGS) \
 		--tag $(REGISTRY)/$(IMG_NAME):$(IMG_TAG) .
 
-.PHONY: check-racer-build-config
-check-racer-build-config: ## Validate Racer POC image/platform settings before invoking Docker.
-	@test "$(ARCH)" = amd64 && test "$(PLATFORMS)" = linux/amd64 || \
-		{ echo 'Racer POC supports only ARCH=amd64 and PLATFORMS=linux/amd64.' >&2; exit 1; }
-	@test -n "$(strip $(REGISTRY))" && test -n "$(strip $(KAITO_BASE_IMG_NAME))" && test -n "$(strip $(KAITO_BASE_IMG_TAG))" || \
-		{ echo 'REGISTRY, KAITO_BASE_IMG_NAME and KAITO_BASE_IMG_TAG must be non-empty.' >&2; exit 1; }
-	@test -n "$(strip $(RACER_STREAMING_IMAGE))" || \
-		{ echo 'RACER_STREAMING_IMAGE must be non-empty.' >&2; exit 1; }
-
-.PHONY: docker-build-racer-streaming
-docker-build-racer-streaming: check-racer-build-config ## Build Racer runtime from the existing registry-accessible kaito-base image.
-	@test "$(REGISTRY)/$(KAITO_BASE_IMG_NAME):$(KAITO_BASE_IMG_TAG)" != "$(RACER_STREAMING_IMAGE)" || \
-		{ echo 'RACER_STREAMING_IMAGE must differ from the kaito-base image.' >&2; exit 1; }
-	@case "$(RACER_STREAMING_IMAGE)" in *@*) \
-		echo 'RACER_STREAMING_IMAGE output requires a tag, not a digest.' >&2; exit 1;; esac
-	$(MAKE) docker-buildx
-	docker buildx build \
-		--file ./docker/racer-streaming/Dockerfile \
-		--output="$(OUTPUT_TYPE)" \
-		--platform="$(PLATFORMS)" \
-		--build-arg KAITO_BASE_IMAGE="$(REGISTRY)/$(KAITO_BASE_IMG_NAME):$(KAITO_BASE_IMG_TAG)" \
-		--pull \
-		$(BUILD_FLAGS) \
-		--tag "$(RACER_STREAMING_IMAGE)" .
-
 .PHONY: docker-build-ragengine
 docker-build-ragengine: docker-buildx ## Build Docker image for RAG Engine.
 	docker buildx build \
@@ -365,7 +336,7 @@ docker-build-ragengine: docker-buildx ## Build Docker image for RAG Engine.
 		--tag $(REGISTRY)/$(RAGENGINE_IMAGE_NAME):$(IMG_TAG) .
 
 .PHONY: docker-build-kaito-base
-docker-build-kaito-base: docker-buildx ## Build Docker image for KAITO base.
+docker-build-kaito-base: docker-buildx ## Build KAITO GPU base including the opt-in Racer provider.
 	docker buildx build \
         --build-arg VERSION=$(KAITO_BASE_IMG_TAG) \
 		--build-arg MODEL_TYPE=text-generation \
